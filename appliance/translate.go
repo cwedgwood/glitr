@@ -56,7 +56,13 @@ func Wwid(wwn string) string {
 
 // maxUnmapBytes bounds a single discard. It is stated in bytes because the
 // kernel attribute counts blocks, whose size differs between volumes.
-const maxUnmapBytes = 1 << 30
+//
+// Larger is not simply better. The kernel punches the whole range in one
+// fallocate, and every other write to the volume waits for it. MEASURED on a
+// scratch file, badly fragmented and sharing blocks with a clone: the longest
+// stall was 0.3s at 4MiB, 1.2s at 64MiB and 8.9s at 1GiB. Several of the last,
+// queued, approach an initiator's 30s command timeout.
+const maxUnmapBytes = 64 << 20
 
 // desiredLIO translates the whole appliance desired state into an
 // lio.Config (one target, one TPG). Caller must hold c.mu.
@@ -231,8 +237,8 @@ func (c *Coordinator) desiredLIO() lio.Config {
 				// default for fileio is 8192 blocks, 4MiB at 512n, so
 				// discarding a whole volume -- which mkfs.xfs does before
 				// writing anything -- takes 262144 commands per TiB. With a
-				// 9ms round trip that was more than 5 minutes for 1TiB; at
-				// 1GiB per command the whole mkfs took 19 seconds.
+				// 9ms round trip that was more than 5 minutes for 1TiB.
+				// maxUnmapBytes makes it 16384 commands.
 				"max_unmap_lba_count": strconv.Itoa(maxUnmapBytes / v.BlockSize),
 			},
 		})

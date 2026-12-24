@@ -90,6 +90,7 @@ func TestDiscoverFakeTree(t *testing.T) {
 	wr("/var/lib/glitr/test0.img", "core", "fileio_0", "test0", "udev_path")
 	wr("T10 VPD Unit Serial Number: abc-123", "core", "fileio_0", "test0", "wwn", "vpd_unit_serial")
 	wr("4096", "core", "fileio_0", "test0", "attrib", "block_size") // managed attr must round-trip (H2)
+	wr("16384", "core", "fileio_0", "test0", "attrib", "max_unmap_lba_count")
 
 	// Target / TPG / portal.
 	wr("1", "iscsi", iqn, "tpgt_1", "enable")
@@ -127,6 +128,9 @@ func TestDiscoverFakeTree(t *testing.T) {
 	}
 	if b.Attributes["block_size"] != "4096" {
 		t.Fatalf("backstore block_size not discovered: %+v", b.Attributes)
+	}
+	if b.Attributes["max_unmap_lba_count"] != "16384" {
+		t.Fatalf("backstore max_unmap_lba_count not discovered: %+v", b.Attributes)
 	}
 
 	if len(cfg.Targets) != 1 {

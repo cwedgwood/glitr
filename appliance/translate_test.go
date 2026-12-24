@@ -15,7 +15,7 @@ func TestDiscardLimitIsTheSameSizeForEveryBlockSize(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	for blockSize, want := range map[int]string{512: "2097152", 4096: "262144"} {
+	for blockSize, want := range map[int]string{512: "131072", 4096: "16384"} {
 		v := &Object{UUID: "3f2504e0-4f89-11d3-9a0c-0305e82c3311", Name: "v", Kind: KindVolume,
 			WWN: "aaaabbbbccccdddd", Capacity: 1 << 20, BlockSize: blockSize, State: stateReady}
 		c := &Coordinator{store: store, cfg: Config{TargetIQN: "iqn.2026-01.dev.glitr:app"}, st: db{
@@ -25,7 +25,7 @@ func TestDiscardLimitIsTheSameSizeForEveryBlockSize(t *testing.T) {
 			Exports:     map[string]int{v.UUID: 0},
 		}}
 		if got := c.desiredLIO().Backstores[0].Attributes["max_unmap_lba_count"]; got != want {
-			t.Errorf("block size %d: max_unmap_lba_count = %q, want %q (1GiB)", blockSize, got, want)
+			t.Errorf("block size %d: max_unmap_lba_count = %q, want %q (64MiB)", blockSize, got, want)
 		}
 	}
 }
