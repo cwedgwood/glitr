@@ -7,6 +7,29 @@ import (
 	"github.com/cwedgwood/glitr/storage"
 )
 
+// TestDiscardLimitIsTheSameSizeForEveryBlockSize guards the unit: the kernel
+// counts blocks, so a constant block count would allow eight times more on a
+// 4096-byte volume than on a 512-byte one.
+func TestDiscardLimitIsTheSameSizeForEveryBlockSize(t *testing.T) {
+	store, err := storage.Open(t.TempDir())
+	if err != nil {
+		t.Fatal(err)
+	}
+	for blockSize, want := range map[int]string{512: "131072", 4096: "16384"} {
+		v := &Object{UUID: "3f2504e0-4f89-11d3-9a0c-0305e82c3311", Name: "v", Kind: KindVolume,
+			WWN: "aaaabbbbccccdddd", Capacity: 1 << 20, BlockSize: blockSize, State: stateReady}
+		c := &Coordinator{store: store, cfg: Config{TargetIQN: "iqn.2026-01.dev.glitr:app"}, st: db{
+			Objects:     []*Object{v},
+			Hosts:       []*Host{{UUID: "h", Name: "h", Bindings: Bindings{IQNs: []string{"iqn.x:a"}}}},
+			Connections: []*Connection{{ObjectUUID: v.UUID, HostUUID: "h"}},
+			Exports:     map[string]int{v.UUID: 0},
+		}}
+		if got := c.desiredLIO().Backstores[0].Attributes["max_unmap_lba_count"]; got != want {
+			t.Errorf("block size %d: max_unmap_lba_count = %q, want %q (64MiB)", blockSize, got, want)
+		}
+	}
+}
+
 // TestDesiredLIO checks the appliance→LIO translation without touching the
 // kernel: a coordinator built by hand (bypassing Open/reconcile) should
 // produce the expected lio.Config.

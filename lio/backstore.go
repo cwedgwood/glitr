@@ -928,10 +928,14 @@ func (a *applyCtx) removeBackstore(b Backstore) error {
 // attrib/emulate_tpu on an exported fileio backstore is accepted and takes
 // effect without re-export).
 //
+// max_unmap_lba_count goes with them: a restore that omitted it would leave the
+// device discarding at the kernel's default size per command.
+//
 // Absent is tolerated, not an error: a backend with no UNMAP support does not
 // expose them, and discoverBackstores skips attributes that do not exist.
 var discoveredBackstoreAttrs = []string{
-	"block_size", "emulate_write_cache", "emulate_tpu", "emulate_tpws", "optimal_sectors",
+	"block_size", "emulate_write_cache", "emulate_tpu", "emulate_tpws",
+	"max_unmap_lba_count", "optimal_sectors",
 }
 
 // discoverBackstores enumerates core/*_*/<name> storage objects.
