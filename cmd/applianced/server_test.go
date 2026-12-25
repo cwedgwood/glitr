@@ -2,32 +2,22 @@ package main
 
 import (
 	"errors"
-	"github.com/cwedgwood/glitr/applog"
 	"io"
 	"log/slog"
 	"net"
 	"net/http"
+	"strings"
 	"sync/atomic"
 	"testing"
+	"testing/synctest"
 	"time"
 
 	"github.com/cwedgwood/glitr/appliance"
+	"github.com/cwedgwood/glitr/applog"
 )
 
-// TestRESTServerDropsASilentClient: the daemon used to build its server as
-// &http.Server{Addr, Handler} with no timeouts at all, so a client that
-// connected and then sent nothing held the connection -- and its goroutine --
-// until the process restarted. A half-open TCP session left by a network
-// partition does exactly that, and an appliance is precisely the thing sitting
-// on the far side of one.
-//
-// Behaviour, not constants: asserting ReadHeaderTimeout == 5s would only
-// restate the constructor. This connects, stays silent, and requires the
-// server to hang up.
-//
-// The deadline is derived from the server's OWN setting, so lowering the
-// timeout makes the test faster rather than wrong; removing it makes the test
-// fail, which is the point.
+// TestRESTServerDropsASilentClient: a client that connects and sends nothing, as
+// after a network partition, must not hold its connection until a restart.
 func TestRESTServerDropsASilentClient(t *testing.T) {
 	srv := newRESTServer("127.0.0.1:0", http.NotFoundHandler(), testLogHandler(t))
 	if srv.ReadHeaderTimeout <= 0 {
@@ -49,7 +39,6 @@ func TestRESTServerDropsASilentClient(t *testing.T) {
 	}
 	defer conn.Close()
 
-	// Say nothing at all, then wait for the server to give up on us.
 	slack := 3 * time.Second
 	if err := conn.SetReadDeadline(time.Now().Add(srv.ReadHeaderTimeout + slack)); err != nil {
 		t.Fatal(err)
@@ -68,10 +57,7 @@ func TestRESTServerDropsASilentClient(t *testing.T) {
 	// is the required behaviour.
 }
 
-// TestRESTServerStillServesRealRequests is the counter-test: bounding a
-// connection's life must not break an ordinary request. A WriteTimeout set too
-// aggressively would truncate responses instead of leaking connections, which
-// is a worse failure because it looks like data corruption.
+// TestRESTServerStillServesRealRequests: the limits are not in their way.
 func TestRESTServerStillServesRealRequests(t *testing.T) {
 	srv := newRESTServer("127.0.0.1:0", http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		w.Write([]byte(`{"status":"ok"}`))
@@ -99,18 +85,8 @@ func TestRESTServerStillServesRealRequests(t *testing.T) {
 	}
 }
 
-// TestRunServerWaitsForInFlightHandlers pins the drain JOIN, not merely the
-// presence of a Shutdown call.
-//
-// Shutdown closes the listener before it waits for handlers, so serveFn returns
-// ErrServerClosed almost immediately. Code that returns there exits the process
-// while Shutdown is still draining -- the handlers it was supposed to protect
-// die anyway. That is exactly what this daemon did: the comment claimed
-// "Shutdown drains in-flight HTTP handlers, and that is what waits for a
-// reconcile" while nothing joined the goroutine.
-//
-// A handler that is still running when runServer returns is the failure. The
-// handler here stands in for a reconcile: the operation that must not be cut.
+// TestRunServerWaitsForInFlightHandlers: the process ends when runServer returns,
+// and a handler can be in the middle of changing the kernel.
 func TestRunServerWaitsForInFlightHandlers(t *testing.T) {
 	var finished atomic.Bool
 	const handlerWork = 300 * time.Millisecond
@@ -129,10 +105,9 @@ func TestRunServerWaitsForInFlightHandlers(t *testing.T) {
 	}
 
 	stop := make(chan struct{})
-	drained := make(chan struct{})
 	done := make(chan error, 1)
 	go func() {
-		done <- runServer(slog.Default(), func() error { return srv.Serve(ln) }, srv, stop, drained, 5*time.Second)
+		done <- runServer(slog.Default(), func() error { return srv.Serve(ln) }, srv, stop, closed(), 5*time.Second)
 	}()
 
 	// Put a request in flight, then signal shutdown while it is still running.
@@ -164,8 +139,57 @@ func TestRunServerWaitsForInFlightHandlers(t *testing.T) {
 	}
 }
 
-// TestRunServerReturnsAListenerError: a real serve failure must propagate
-// rather than block forever waiting for a drain that will never be signalled.
+func closed() chan struct{} {
+	c := make(chan struct{})
+	close(c)
+	return c
+}
+
+// TestRunServerWaitsForARecheck: it can be in the middle of changing the kernel,
+// and can be stuck there.
+func TestRunServerWaitsForARecheck(t *testing.T) {
+	for _, tc := range []struct{ check, want time.Duration }{
+		{3 * time.Second, 3 * time.Second},
+		{time.Hour, 5 * time.Second},
+	} {
+		synctest.Test(t, func(t *testing.T) {
+			rechecked := make(chan struct{})
+			time.AfterFunc(tc.check, func() { close(rechecked) })
+			var log strings.Builder
+			start := time.Now()
+			if err := runServer(slog.New(slog.NewTextHandler(&log, nil)), func() error { return http.ErrServerClosed },
+				&http.Server{}, closed(), rechecked, 5*time.Second); err != nil {
+				t.Error(err)
+			}
+			if got := time.Since(start); got != tc.want {
+				t.Errorf("a check of %s: waited %s, want %s", tc.check, got, tc.want)
+			}
+			if got := strings.Contains(log.String(), "lifecycle.drain_failed"); got != (tc.check > tc.want) {
+				t.Errorf("a check of %s: logged %q", tc.check, log.String())
+			}
+		})
+	}
+}
+
+// TestNoRecheckAfterStop: a tick can be waiting when the one that is running ends.
+func TestNoRecheckAfterStop(t *testing.T) {
+	for range 50 { // select picks at random
+		synctest.Test(t, func(t *testing.T) {
+			stop, checks := make(chan struct{}), 0
+			recheck(time.Second, stop, func() {
+				if checks++; checks == 2 {
+					close(stop)
+					time.Sleep(3 * time.Second)
+				}
+			})
+			if checks != 2 {
+				t.Fatalf("%d checks, want none after the second, which stopped them", checks)
+			}
+		})
+	}
+}
+
+// TestRunServerReturnsAListenerError: nothing closes stop then.
 func TestRunServerReturnsAListenerError(t *testing.T) {
 	srv := &http.Server{Handler: http.NotFoundHandler()}
 	want := errors.New("listener exploded")
@@ -173,7 +197,7 @@ func TestRunServerReturnsAListenerError(t *testing.T) {
 	done := make(chan error, 1)
 	go func() {
 		done <- runServer(slog.Default(), func() error { return want }, srv,
-			make(chan struct{}), make(chan struct{}), time.Second)
+			make(chan struct{}), closed(), time.Second)
 	}()
 
 	select {
@@ -183,6 +207,34 @@ func TestRunServerReturnsAListenerError(t *testing.T) {
 		}
 	case <-time.After(5 * time.Second):
 		t.Fatal("a serve error must not block on the drain: nothing will close stop")
+	}
+}
+
+// TestStartedMeansTheAddressIsBound: "started" must not be logged by a daemon
+// that is about to exit because the port is taken.
+func TestStartedMeansTheAddressIsBound(t *testing.T) {
+	ln, err := net.Listen("tcp", "127.0.0.1:0")
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer ln.Close()
+	srv := &http.Server{Addr: ln.Addr().String()}
+	if err := listenAndServe(srv, func() { t.Error("started although the port is taken") }); err == nil {
+		t.Fatal("serving on a taken port must fail")
+	}
+
+	ln.Close()
+	bound := false
+	err = listenAndServe(srv, func() {
+		conn, err := net.Dial("tcp", srv.Addr)
+		if err == nil {
+			bound = true
+			conn.Close()
+		}
+		srv.Close()
+	})
+	if !errors.Is(err, http.ErrServerClosed) || !bound {
+		t.Errorf("started with the address bound = %v, then %v", bound, err)
 	}
 }
 
