@@ -1,8 +1,14 @@
 package lish
 
 import (
+	"crypto/rand"
+	"encoding/hex"
+	"errors"
 	"fmt"
+	"io/fs"
 	"maps"
+	"os"
+	"path/filepath"
 	"slices"
 	"strconv"
 	"strings"
@@ -16,29 +22,44 @@ import (
 func (s *Shell) cmdCreate(args []string) error {
 	switch s.cwd.kind {
 	case kBSType:
-		// create <name> <dev> [size-bytes]
-		if len(args) < 2 {
-			return fmt.Errorf("usage: create <name> <dev> [size-bytes]")
+		// create <name> <dev> [size-bytes] [wwn=<serial>]
+		serial, given := "", false
+		if n := len(args); n > 0 {
+			if serial, given = strings.CutPrefix(args[n-1], "wwn="); given {
+				args = args[:n-1]
+			}
 		}
-		var size int64
-		if len(args) >= 3 {
-			n, err := strconv.ParseInt(args[2], 10, 64)
-			if err != nil {
+		if len(args) < 2 || len(args) > 3 {
+			return fmt.Errorf("usage: create <name> <dev> [size-bytes] [wwn=<serial>]")
+		}
+		b := lio.Backstore{Type: s.cwd.btype, Name: args[0], WWN: serial,
+			// Without it, one host that registers without APTPL erases what was
+			// saved for all of them, and a restart lets a fenced one write.
+			Attributes: map[string]string{"force_pr_aptpl": "1"}}
+		var err error
+		// It is saved and applied again from other working directories.
+		if b.Dev, err = filepath.Abs(args[1]); err != nil {
+			return err
+		}
+		if len(args) == 3 {
+			if b.Size, err = strconv.ParseInt(args[2], 10, 64); err != nil {
 				return fmt.Errorf("bad size %q: %w", args[2], err)
 			}
-			size = n
 		}
-		name, dev := args[0], args[1]
+		if !given {
+			b.WWN = newSerial()
+		}
 		return s.mutate(func(cfg *lio.Config) error {
-			for _, b := range cfg.Backstores {
-				if b.Name == name {
-					return fmt.Errorf("backstore %q already exists", name)
-				}
+			b.HBA = freeHBA(cfg)
+			live := cfg.Backstores
+			cfg.Backstores = append(cfg.Backstores, b)
+			if cfg.Validate() != nil {
+				return nil // Sync refuses it
 			}
-			cfg.Backstores = append(cfg.Backstores, lio.Backstore{
-				Type: s.cwd.btype, HBA: freeHBA(cfg), Name: name, Dev: dev, Size: size,
-			})
-			return nil
+			if err := refuseServed(b, live); err != nil {
+				return err
+			}
+			return s.prepareSavedDir(b)
 		})
 	case kISCSI:
 		// create <iqn>  → target with an enabled tpg1
@@ -47,9 +68,6 @@ func (s *Shell) cmdCreate(args []string) error {
 		}
 		iqn := args[0]
 		return s.mutate(func(cfg *lio.Config) error {
-			if targetIdx(cfg, iqn) >= 0 {
-				return fmt.Errorf("target %q already exists", iqn)
-			}
 			cfg.Targets = append(cfg.Targets, lio.Target{
 				IQN:  iqn,
 				TPGs: []lio.TPG{{Tag: 1, Enable: true}},
@@ -67,11 +85,6 @@ func (s *Shell) cmdCreate(args []string) error {
 		}
 		bs := args[1]
 		return s.editTPG(func(g *lio.TPG) error {
-			for _, l := range g.LUNs {
-				if l.Index == idx {
-					return fmt.Errorf("lun%d already exists", idx)
-				}
-			}
 			g.LUNs = append(g.LUNs, lio.LUN{Index: idx, Backstore: bs})
 			return nil
 		})
@@ -82,40 +95,16 @@ func (s *Shell) cmdCreate(args []string) error {
 		}
 		iqn := args[0]
 		return s.editTPG(func(g *lio.TPG) error {
-			for _, a := range g.ACLs {
-				if a.InitiatorIQN == iqn {
-					return fmt.Errorf("acl %q already exists", iqn)
-				}
-			}
 			g.ACLs = append(g.ACLs, lio.ACL{InitiatorIQN: iqn})
 			return nil
 		})
 	case kPortals:
-		// create <ip> [port]
-		if len(args) < 1 {
-			return fmt.Errorf("usage: create <ip> [port]")
+		// create <ip>[:port] | <ip> [port]
+		np, err := parsePortal(args)
+		if err != nil {
+			return err
 		}
-		port := uint16(lio.DefaultPortalPort)
-		if len(args) >= 2 {
-			p, err := parsePort(args[1])
-			if err != nil {
-				return err
-			}
-			port = p
-		}
-		np, ok := lio.ParsePortal(args[0])
-		if !ok {
-			return fmt.Errorf("bad portal address %q", args[0])
-		}
-		np.Port = port
 		return s.editTPG(func(g *lio.TPG) error {
-			for _, pt := range g.Portals {
-				// Addr comparison, so two spellings of one IPv6 address are
-				// caught here rather than by the kernel refusing the bind.
-				if pt.IP == np.IP && pt.Port == np.Port {
-					return fmt.Errorf("portal %s already exists", np)
-				}
-			}
 			g.Portals = append(g.Portals, np)
 			return nil
 		})
@@ -123,9 +112,59 @@ func (s *Shell) cmdCreate(args []string) error {
 	return fmt.Errorf("cannot create under %s", s.pathOf(s.cwd))
 }
 
+// refuseServed refuses a file or device that a live backstore serves, by whatever name:
+// a reservation on one of them would not stop writes through the other.
+func refuseServed(b lio.Backstore, live []lio.Backstore) error {
+	fi, err := os.Stat(b.Dev)
+	if err != nil {
+		return err
+	}
+	for _, l := range live {
+		served, err := os.Stat(l.Dev)
+		if errors.Is(err, fs.ErrNotExist) {
+			continue
+		}
+		if err != nil {
+			return fmt.Errorf("backstore %s: %w", l.Name, err)
+		}
+		if os.SameFile(fi, served) {
+			return fmt.Errorf("backstore %s/%s already serves %q, as %q: initiators would see a "+
+				"second disk, whose reservations don't protect the first", l.Type, l.Name, b.Dev, l.Dev)
+		}
+	}
+	return nil
+}
+
+// prepareSavedDir has what the kernel saves of b's reservations survive a crash. It
+// refuses a missing directory, whatever b is: what holds it may not be mounted, and
+// an empty one would tell the next restore that nothing was reserved on any volume.
+func (s *Shell) prepareSavedDir(b lio.Backstore) error {
+	dbRoot, err := s.m.DBRoot()
+	if err != nil {
+		return err
+	}
+	// First, as PrepareSavedDir would make it.
+	if _, err := lio.ReadSavedReservations(dbRoot, b.WWN); err != nil {
+		return err
+	}
+	err = lio.PrepareSavedDir(dbRoot)
+	if errors.Is(err, lio.ErrNotSynchronous) {
+		s.printf("WARNING: %v. A crash of this host can undo a reservation change that an "+
+			"initiator was told had succeeded\n", err)
+		return nil
+	}
+	return err
+}
+
 // --- delete ---------------------------------------------------------------
 
 func (s *Shell) cmdDelete(args []string) error {
+	switch s.cwd.kind {
+	case kBackstore, kTarget, kLUN, kACL, kMappedLUN, kPortal:
+		if len(args) > 0 {
+			return fmt.Errorf("delete doesn't take %q here: it deletes %s", args, s.pathOf(s.cwd))
+		}
+	}
 	switch s.cwd.kind {
 	case kBSType:
 		if len(args) != 1 {
@@ -133,7 +172,11 @@ func (s *Shell) cmdDelete(args []string) error {
 		}
 		return s.deleteBackstore(s.cwd.btype, args[0])
 	case kBackstore:
-		return s.deleteBackstore(s.cwd.btype, s.cwd.name)
+		if err := s.deleteBackstore(s.cwd.btype, s.cwd.name); err != nil {
+			return err
+		}
+		s.cwd, _ = s.parentOf(s.cwd)
+		return nil
 	case kTarget:
 		iqn := s.cwd.iqn
 		if err := s.mutate(func(cfg *lio.Config) error {
@@ -194,20 +237,9 @@ func (s *Shell) cmdDelete(args []string) error {
 	case kMappedLUN:
 		return s.cmdUnmapIndex(s.cwd.initiator, s.cwd.index, true)
 	case kPortals:
-		if len(args) < 1 {
-			return fmt.Errorf("usage: delete <ip> [port]")
-		}
-		p, ok := parsePortalLabel(strings.Join(args, ":"))
-		if len(args) >= 2 {
-			pt, err := parsePort(args[1])
-			if err != nil {
-				return err
-			}
-			p, ok = lio.ParsePortal(args[0])
-			p.Port = pt
-		}
-		if !ok {
-			return fmt.Errorf("bad portal %v", args)
+		p, err := parsePortal(args)
+		if err != nil {
+			return err
 		}
 		return s.deletePortal(p)
 	case kPortal:
@@ -247,12 +279,12 @@ func (s *Shell) deleteACL(iqn string) error {
 func (s *Shell) deletePortal(p lio.Portal) error {
 	return s.editTPG(func(g *lio.TPG) error {
 		for i, pt := range g.Portals {
-			if pt.IP == p.IP && (pt.Port == p.Port || (pt.Port == 0 && p.Port == lio.DefaultPortalPort)) {
+			if pt == p {
 				g.Portals = append(g.Portals[:i], g.Portals[i+1:]...)
 				return nil
 			}
 		}
-		return fmt.Errorf("no such portal %s:%d", p.IP, p.Port)
+		return fmt.Errorf("no such portal %s", p)
 	})
 }
 
@@ -263,6 +295,9 @@ func (s *Shell) cmdSet(args []string) error {
 		return fmt.Errorf("usage: set <attr> <value>")
 	}
 	attr, val := args[0], args[1]
+	if val == "" { // to lio that means "leave it as it is"
+		return fmt.Errorf("%s can't be set to nothing", attr)
+	}
 	switch s.cwd.kind {
 	case kBackstore:
 		name, bt := s.cwd.name, s.cwd.btype
@@ -280,27 +315,20 @@ func (s *Shell) cmdSet(args []string) error {
 				b.ProductID = val
 			case "revision":
 				b.Revision = val
-			case "block_size":
-				if b.Attributes == nil {
-					b.Attributes = map[string]string{}
+			default:
+				// Only what was discovered would be saved and restored.
+				if _, ok := b.Attributes[attr]; !ok {
+					known := append([]string{"wwn", "vendor_id", "product_id", "revision"}, sortedKeys(b.Attributes)...)
+					return fmt.Errorf("unknown backstore attr %q (%s)", attr, strings.Join(known, "|"))
 				}
 				b.Attributes[attr] = val
-			default:
-				return fmt.Errorf("unknown backstore attr %q (wwn|vendor_id|product_id|revision|block_size)", attr)
 			}
 			return nil
 		})
 	case kTPG:
-		// Warn, do not refuse. An unmanaged attribute still applies to the
-		// running kernel, so refusing would remove a capability the shell has
-		// always had -- but Discover reads only the managed set, so `save`
-		// omits it and it is gone at the next boot with nothing reporting it.
-		// That silent loss is the whole reason the managed set was widened
-		// from 3 keys to 13; a key outside it has the same problem.
 		if !slices.Contains(lio.DiscoveredTPGAttrs(), attr) {
-			s.printf("WARNING: %s is not in the set this appliance saves and restores, "+
-				"so it applies now but `save` will omit it and it will be gone at the "+
-				"next boot\n", attr)
+			s.printf("WARNING: %s is not an attribute that Discover reads, so `save` omits it "+
+				"and a restore doesn't bring it back\n", attr)
 		}
 		return s.editTPG(func(g *lio.TPG) error {
 			if g.Attributes == nil {
@@ -324,28 +352,42 @@ func (s *Shell) cmdMap(args []string) error {
 	if s.cwd.kind != kACL {
 		return fmt.Errorf("map only applies to an acl")
 	}
-	if len(args) < 2 {
-		return fmt.Errorf("usage: map <mapped-lun> <tpg-lun> [ro]")
-	}
-	ml, err := strconv.Atoi(args[0])
+	ml, err := parseMappedLUN(args)
 	if err != nil {
-		return fmt.Errorf("bad mapped-lun %q: %w", args[0], err)
+		return err
 	}
-	tl, err := strconv.Atoi(args[1])
-	if err != nil {
-		return fmt.Errorf("bad tpg-lun %q: %w", args[1], err)
-	}
-	ro := len(args) >= 3 && (args[2] == "ro" || args[2] == "1" || args[2] == "true")
 	iqn := s.cwd.initiator
 	return s.editACL(iqn, func(a *lio.ACL) error {
-		for _, m := range a.MappedLUNs {
-			if m.Index == ml {
-				return fmt.Errorf("mapped_lun%d already exists", ml)
-			}
-		}
-		a.MappedLUNs = append(a.MappedLUNs, lio.MappedLUN{Index: ml, TPGLUN: tl, WriteProtect: ro})
+		a.MappedLUNs = append(a.MappedLUNs, ml)
 		return nil
 	})
+}
+
+// parseMappedLUN reads the operands of map. An unrecognised mode is an error:
+// taking it as "writable" would give away the write access a mistyped "ro" was
+// meant to withhold.
+func parseMappedLUN(args []string) (lio.MappedLUN, error) {
+	var ml lio.MappedLUN
+	if len(args) < 2 || len(args) > 3 {
+		return ml, fmt.Errorf("usage: map <mapped-lun> <tpg-lun> [ro|rw]")
+	}
+	var err error
+	if ml.Index, err = strconv.Atoi(args[0]); err != nil {
+		return ml, fmt.Errorf("bad mapped-lun %q: %w", args[0], err)
+	}
+	if ml.TPGLUN, err = strconv.Atoi(args[1]); err != nil {
+		return ml, fmt.Errorf("bad tpg-lun %q: %w", args[1], err)
+	}
+	if len(args) == 3 {
+		switch args[2] {
+		case "ro", "1", "true":
+			ml.WriteProtect = true
+		case "rw", "0", "false":
+		default:
+			return ml, fmt.Errorf("bad mode %q: want ro or rw", args[2])
+		}
+	}
+	return ml, nil
 }
 
 func (s *Shell) cmdUnmap(args []string) error {
@@ -406,7 +448,9 @@ func (s *Shell) cmdInfo(args []string) error {
 		s.printf("dev:        %s\n", b.Dev)
 		s.printf("size:       %d\n", b.Size)
 		s.printf("wwn:        %s\n", b.WWN)
-		s.printf("wwid:       %s\n", wwidOf(b.WWN))
+		if w := wwidOf(b.WWN); w != "" {
+			s.printf("wwid:       %s (with the kernel's default company_id)\n", w)
+		}
 		if b.VendorID != "" {
 			s.printf("vendor_id:  %s\n", b.VendorID)
 		}
@@ -476,17 +520,24 @@ func (s *Shell) printMap(m map[string]string, want []string) error {
 
 func (s *Shell) cmdHelp() error {
 	s.printf(`navigation: ls [path]  tree [path]  cd [path]  pwd  info [path]  get [attr...]
-globals:    saveconfig [file]  restoreconfig [file]  clearconfig  help  exit
+globals:    saveconfig [file]  restoreconfig [file]  clearconfig (from /)  help  exit
   (tree = recursive dump from here; 'lish discover' dumps the whole config as JSON)
 contextual verbs by location:
-  /backstores/<type>   create <name> <dev> [size] | delete <name>
-  <backstore>          set wwn|vendor_id|product_id|revision|block_size <v> | info
+  /backstores/<type>   create <name> <dev> [size] [wwn=<serial>] | delete <name>
+  <backstore>          set wwn|vendor_id|product_id|revision|<attr> <v> | info
   /iscsi               create <iqn> | (cd <iqn>) delete
   <tpg>                enable | disable | set <attr> <v> | info
   <tpg>/luns           create <index> <backstore> | delete <index>
   <tpg>/acls           create <iqn> | delete <iqn>
-  <acl>                map <mapped-lun> <tpg-lun> [ro] | unmap <mapped-lun>
+  <acl>                map <mapped-lun> <tpg-lun> [ro|rw] | unmap <mapped-lun>
   <tpg>/portals        create <ip> [port] | delete <ip> [port]
+creating a backstore needs the directory where the kernel saves reservations. If it is
+missing, mount what holds it. Only if no volume had a reservation, as on a new host, make it:
+  mkdir -p "$(cat /sys/kernel/config/target/dbroot)/pr"
+taking away the mapping of the host that holds a reservation (unmap, or delete its acl or
+lun) can end the reservation: the other hosts can then write. The kernel's saved file still
+lists an unmapped host, so if it is mapped again as it was, a restore after a restart or a
+clear can register it again, even if it hasn't registered since.
 `)
 	return nil
 }
@@ -511,23 +562,19 @@ func (s *Shell) cmdRestore(args []string) error {
 		path = args[0]
 	}
 	rep, err := saveconfig.Restore(s.m, path)
-	if err != nil {
-		return err
-	}
-	s.printf("restored from %s (%d changes)\n", path, len(rep.Changes))
 	s.invalidate()
-	return nil
+	return PrintReport(s.out, "restored from "+path, rep, err)
 }
 
-func (s *Shell) cmdClear() error {
-	rep, err := s.m.Clear()
-	if err != nil {
-		return err
+// cmdClear removes every export on the host. A path, typed after it or as the
+// current location, looks like a limit on that, so refuse rather than ignore it.
+func (s *Shell) cmdClear(args []string) error {
+	if len(args) > 0 || s.cwd.kind != kRoot {
+		return errors.New("clear removes everything, not one path: run it from / without arguments")
 	}
-	s.printf("cleared (%d changes)\n", len(rep.Changes))
-	s.cwd = rootNode()
+	rep, err := s.m.Clear()
 	s.invalidate()
-	return nil
+	return PrintReport(s.out, "cleared", rep, err)
 }
 
 // --- edit helpers ---------------------------------------------------------
@@ -563,6 +610,14 @@ func (s *Shell) editACL(initiator string, fn func(a *lio.ACL) error) error {
 
 // --- pure helpers ---------------------------------------------------------
 
+// newSerial returns a random serial, as the kernel doesn't make one up. Initiators
+// take backstores with equal serials for one disk, and saved reservations go by it.
+func newSerial() string {
+	var serial [8]byte
+	rand.Read(serial[:]) // never fails
+	return hex.EncodeToString(serial[:])
+}
+
 func freeHBA(cfg *lio.Config) int {
 	used := map[int]bool{}
 	for _, b := range cfg.Backstores {
@@ -594,7 +649,8 @@ func findBackstore(cfg *lio.Config, bt lio.BackstoreType, name string) *lio.Back
 }
 
 // wwidOf renders the initiator-visible NAA wwid for a 16-hex wwn, or "" if the
-// wwn is not the expected width (kernel-assigned values are still 16 hex).
+// wwn is not the expected width (kernel-assigned values are still 16 hex). It
+// assumes the backstore's wwn/company_id is still the kernel's default, 001405.
 func wwidOf(wwn string) string {
 	if len(wwn) != 16 {
 		return ""
