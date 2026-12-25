@@ -88,12 +88,6 @@ func (s *Store) DiskPath(uuid string) string {
 	return filepath.Join(s.objDir(uuid), "disk")
 }
 
-// Exists reports whether an object's backing file is present.
-func (s *Store) Exists(uuid string) bool {
-	_, err := os.Stat(s.DiskPath(uuid))
-	return err == nil
-}
-
 // ObjectDirs lists the committed object directories, excluding staging and
 // quarantine.
 //
@@ -178,7 +172,11 @@ func (s *Store) Clone(srcUUID, dstUUID string) error {
 	return s.stage(dstUUID, func(disk string) error { return reflink(disk, src) })
 }
 
-// Resize grows an object's backing file. Shrinking is not supported.
+// Resize makes an object's backing file at least newSize long, and durable.
+//
+// It never shrinks one. A file already longer is a grow that was interrupted
+// before its size was recorded, and which sizes are valid is the caller's to
+// decide from that record.
 func (s *Store) Resize(uuid string, newSize int64) error {
 	f, err := os.OpenFile(s.DiskPath(uuid), os.O_WRONLY, 0)
 	if err != nil {
@@ -189,19 +187,18 @@ func (s *Store) Resize(uuid string, newSize int64) error {
 	if err != nil {
 		return err
 	}
-	if newSize < st.Size() {
-		return fmt.Errorf("storage: shrink unsupported (%d < %d)", newSize, st.Size())
+	if newSize > st.Size() {
+		if err := f.Truncate(newSize); err != nil {
+			return err
+		}
 	}
-	if newSize == st.Size() {
-		return nil
-	}
-	if err := f.Truncate(newSize); err != nil {
-		return err
-	}
+	// Synced even when it was long enough: the attempt that grew it may have
+	// failed before its own sync.
 	return f.Sync()
 }
 
-// Size reports the backing file's current size.
+// Size reports the backing file's current size. The error matches
+// [os.ErrNotExist] only when the file is known to be absent.
 func (s *Store) Size(uuid string) (int64, error) {
 	st, err := os.Stat(s.DiskPath(uuid))
 	if err != nil {
