@@ -7,6 +7,7 @@ import (
 	"io"
 	"net/http"
 	"net/http/httptest"
+	"reflect"
 	"strings"
 	"testing"
 	"time"
@@ -49,6 +50,25 @@ func TestPathsCarryTheVersionPrefixExactlyOnce(t *testing.T) {
 		got := c.url(nil, "volumes")
 		if got != "http://h:8080/v1/volumes" {
 			t.Errorf("endpoint %q built %q", ep, got)
+		}
+	}
+}
+
+// TestASeparatorInANameStaysEscaped: whatever the endpoint's own path is.
+func TestASeparatorInANameStaysEscaped(t *testing.T) {
+	for ep, want := range map[string]string{
+		"http://h/a%20b":  "http://h/a%20b/v1/volumes/x%2Fy",
+		"http://h/a%2Fb/": "http://h/a%2Fb/v1/volumes/x%2Fy",
+		"http://h/%C3%A9": "http://h/%C3%A9/v1/volumes/x%2Fy",
+		"http://h/a%2F":   "http://h/a%2F/v1/volumes/x%2Fy",
+		"http://h/a%2F//": "http://h/a%2F/v1/volumes/x%2Fy",
+	} {
+		c, err := New(ep)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if got := c.url(nil, "volumes", "x/y"); got != want {
+			t.Errorf("endpoint %q built %q, want %q", ep, got, want)
 		}
 	}
 }
@@ -109,6 +129,89 @@ func TestMethodsAndBodies(t *testing.T) {
 	}
 	if strings.Contains(built, "%25") {
 		t.Errorf("built %q; the segment was escaped twice", built)
+	}
+}
+
+// TestDotNamesAreRefusedUnsent: a server cleans them out of the path. Then
+// disconnecting the host ".." deletes the object.
+func TestDotNamesAreRefusedUnsent(t *testing.T) {
+	c := newTestClient(t, func(_ http.ResponseWriter, r *http.Request) {
+		t.Errorf("sent %s %s", r.Method, r.URL.Path)
+	})
+	ctx := context.Background()
+	for _, name := range []string{".", ".."} {
+		_, disconnectErr := c.Disconnect(ctx, KindVolume, "v", name)
+		for call, err := range map[string]error{"Disconnect": disconnectErr, "Delete": c.Delete(ctx, KindVolume, name),
+			"DeleteHost": c.DeleteHost(ctx, name)} {
+			if err == nil {
+				t.Errorf("%s accepted %q", call, name)
+			}
+		}
+	}
+}
+
+// TestOnlyAGETFollowsARedirect: a 302 turns a DELETE into a GET, and the login page
+// that answers it would be a success.
+func TestOnlyAGETFollowsARedirect(t *testing.T) {
+	for _, status := range []int{http.StatusFound, http.StatusTemporaryRedirect} {
+		mux := http.NewServeMux()
+		mux.HandleFunc("GET /login", func(w http.ResponseWriter, _ *http.Request) { io.WriteString(w, "[]") })
+		mux.HandleFunc("GET /v1/hosts", http.RedirectHandler("/login", status).ServeHTTP)
+		mux.HandleFunc("/v1/", http.RedirectHandler("/elsewhere", status).ServeHTTP)
+		mux.HandleFunc("/elsewhere", func(http.ResponseWriter, *http.Request) { t.Error("the redirect was followed") })
+		srv := httptest.NewServer(mux)
+		defer srv.Close()
+		followed := 0
+		hc := &http.Client{CheckRedirect: func(*http.Request, []*http.Request) error { followed++; return nil }}
+		c, err := New(srv.URL, WithHTTPClient(hc))
+		if err != nil {
+			t.Fatal(err)
+		}
+		ctx := context.Background()
+		_, renameErr := c.RenameHost(ctx, "h", "i")
+		for call, err := range map[string]error{"Delete": c.Delete(ctx, KindVolume, "v"), "RenameHost": renameErr} {
+			var e *Error
+			if !errors.As(err, &e) || e.StatusCode != status {
+				t.Errorf("%s got %v, want HTTP %d", call, err, status)
+			}
+		}
+		if _, err := c.ListHosts(ctx); err != nil || followed != 1 {
+			t.Errorf("GET: %v, and the caller's CheckRedirect ran %d times, want 1", err, followed)
+		}
+	}
+}
+
+func TestListWithoutAKindListsVolumes(t *testing.T) {
+	c := newTestClient(t, func(w http.ResponseWriter, r *http.Request) {
+		if r.URL.Path != "/v1/volumes" {
+			t.Errorf("asked for %s", r.URL.Path)
+		}
+		io.WriteString(w, "[]")
+	})
+	if _, err := c.List(context.Background(), ""); err != nil {
+		t.Error(err)
+	}
+	if _, err := c.List(context.Background(), "volumes"); err == nil {
+		t.Error("an unknown kind was accepted")
+	}
+}
+
+// TestUnknownKindIsRefusedUnsent: guessing a kind could delete or unfence a
+// different object that has the same name.
+func TestUnknownKindIsRefusedUnsent(t *testing.T) {
+	c := newTestClient(t, func(_ http.ResponseWriter, r *http.Request) {
+		t.Errorf("sent %s %s", r.Method, r.URL.Path)
+	})
+	ctx := context.Background()
+	for _, k := range []Kind{"", "volumes", "hosts"} {
+		_, clearErr := c.ClearReservation(ctx, k, "v", "v")
+		_, disconnectErr := c.Disconnect(ctx, k, "v", "h")
+		for call, err := range map[string]error{"Delete": c.Delete(ctx, k, "v"),
+			"ClearReservation": clearErr, "Disconnect": disconnectErr} {
+			if err == nil {
+				t.Errorf("%s accepted kind %q", call, k)
+			}
+		}
 	}
 }
 
@@ -308,16 +411,32 @@ func TestDeleteToleratesAnEmptyBody(t *testing.T) {
 	}
 }
 
-func TestHealthDecodesTheVerdict(t *testing.T) {
+// TestHealthDecodesEveryField: one that is not decoded reads as "nothing wrong".
+func TestHealthDecodesEveryField(t *testing.T) {
 	c := newTestClient(t, func(w http.ResponseWriter, r *http.Request) {
-		_, _ = w.Write([]byte(`{"status":"warning","pr_stranded":["vol1: stranded"]}`))
+		w.WriteHeader(http.StatusServiceUnavailable)
+		io.WriteString(w, `{"status":"degraded","error":"1","quarantined_volume_dirs":["2"],
+			"pr_unbound":["3"],"pr_stranded":["4"],"pr_checked_at":"5","pr_strand_undecided":["6"],
+			"clear_in_progress":"7","withheld_after_failed_clear":["8","9"],"pr_held":["10"],
+			"storage_missing":["11"],"storage_truncated":["12"],"db_backup_failing":"13",
+			"attribute_drift":["14"],"portal_flag_ignored":"15","iqn_flag_ignored":"16"}`)
 	})
-	h, err := c.Health(context.Background())
+	want := Health{Status: "degraded", Error: "1", QuarantinedVolumeDirs: []string{"2"},
+		PRUnbound: []string{"3"}, PRStranded: []string{"4"}, PRCheckedAt: "5", PRStrandUndecided: []string{"6"},
+		ClearInProgress: "7", Withheld: []string{"8", "9"}, PRHeld: []string{"10"},
+		StorageMissing: []string{"11"}, StorageTruncated: []string{"12"}, DBBackupFailing: "13",
+		AttributeDrift: []string{"14"}, PortalFlagIgnored: "15", IQNFlagIgnored: "16"}
+	got, err := c.Health(context.Background())
 	if err != nil {
 		t.Fatal(err)
 	}
-	if h.Status != "warning" || len(h.PRStranded) != 1 {
-		t.Errorf("decoded %+v", h)
+	if !reflect.DeepEqual(got, want) {
+		t.Errorf("got  %+v\nwant %+v", got, want)
+	}
+	for v, i := reflect.ValueOf(want), 0; i < v.NumField(); i++ {
+		if v.Field(i).IsZero() {
+			t.Errorf("this test does not cover %s", v.Type().Field(i).Name)
+		}
 	}
 }
 
@@ -325,10 +444,8 @@ type roundTripperFunc func(*http.Request) (*http.Response, error)
 
 func (f roundTripperFunc) RoundTrip(r *http.Request) (*http.Response, error) { return f(r) }
 
-// TestHealthKeepsTheBodyOnDegraded: the appliance answers 503 for "degraded"
-// and puts the reason -- and the fencing signals -- in the body. Turning that
-// into a bare error, which this client used to do, threw away pr_unbound at
-// exactly the moment it means something.
+// TestHealthKeepsTheBodyOnDegraded: the appliance answers 503, and the reason and
+// the fencing signals are only in the body.
 func TestHealthKeepsTheBodyOnDegraded(t *testing.T) {
 	c := newTestClient(t, func(w http.ResponseWriter, r *http.Request) {
 		w.Header().Set("Content-Type", "application/json")
@@ -379,19 +496,116 @@ func TestHealthStillErrsOnANonApplianceBody(t *testing.T) {
 	}
 }
 
-// A warning is served with 200 and the same body shape, and must read the same
-// way: the status field is the verdict either way.
-func TestHealthReadsAWarning(t *testing.T) {
+// TestHealthRefusesAnotherServicesStatus: a "status" field alone does not make
+// an answer the appliance's.
+func TestHealthRefusesAnotherServicesStatus(t *testing.T) {
+	for _, tc := range []struct {
+		code int
+		body string
+	}{
+		{http.StatusInternalServerError, `{"status":"warning"}`},
+		{http.StatusServiceUnavailable, `{"status":"ok"}`},
+		{http.StatusOK, `{"status":"UP"}`},
+	} {
+		c := newTestClient(t, func(w http.ResponseWriter, r *http.Request) {
+			w.WriteHeader(tc.code)
+			io.WriteString(w, tc.body)
+		})
+		if h, err := c.Health(context.Background()); err == nil {
+			t.Errorf("HTTP %d %s was read as a verdict: %+v", tc.code, tc.body, h)
+		}
+	}
+}
+
+// TestLargeResultsAreReadInFull: a warning per volume passes 64KiB on a large
+// appliance, both in health and in the result a failed clear carries.
+func TestLargeResultsAreReadInFull(t *testing.T) {
+	const n = 2000
+	list := `["` + strings.Repeat(strings.Repeat("v", 100)+`","`, n-1) + `last"]`
 	c := newTestClient(t, func(w http.ResponseWriter, r *http.Request) {
-		io.WriteString(w, `{"status":"warning","pr_unbound":["vol-a"]}`)
+		w.WriteHeader(http.StatusServiceUnavailable)
+		if r.Method == http.MethodGet {
+			io.WriteString(w, `{"status":"degraded","pr_unbound":`+list+`}`)
+			return
+		}
+		io.WriteString(w, `{"padding":`+list+`,"error":"rebuild failed","code":"fence_dropped"}`)
 	})
 
 	h, err := c.Health(context.Background())
-	if err != nil {
-		t.Fatal(err)
+	if err != nil || len(h.PRUnbound) != n {
+		t.Errorf("health: %d names of %d, err %.200v", len(h.PRUnbound), n, err)
 	}
-	if h.Status != "warning" || len(h.PRUnbound) != 1 {
-		t.Errorf("warning body not read: %+v", h)
+	if _, err := c.ClearReservation(context.Background(), KindVolume, "v", "v"); !IsCode(err, CodeFenceDropped) {
+		t.Errorf("a long failure lost its code: %.200v", err)
+	}
+}
+
+// TestHealthOverTheLimitIsAnError: a cut-off report must say so.
+func TestHealthOverTheLimitIsAnError(t *testing.T) {
+	c := newTestClient(t, func(w http.ResponseWriter, r *http.Request) {
+		io.WriteString(w, `{"status":"ok"}`+strings.Repeat(" ", maxResultBody))
+	})
+	if h, err := c.Health(context.Background()); err == nil || !strings.Contains(err.Error(), "over") {
+		t.Errorf("got %+v, %.200v; want an error naming the limit", h, err)
+	}
+}
+
+// TestAFailureThatBreaksOffSaysSo: what is lost can be the same warning.
+func TestAFailureThatBreaksOffSaysSo(t *testing.T) {
+	c := newTestClient(t, func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Content-Length", "1000")
+		w.WriteHeader(http.StatusConflict)
+		io.WriteString(w, `{"error":"failed","warn`)
+	})
+	_, err := c.ClearReservation(context.Background(), KindVolume, "v", "v")
+	var e *Error
+	if !errors.As(err, &e) || e.StatusCode != http.StatusConflict || !strings.Contains(e.Message, "broke off") {
+		t.Errorf("got %v, want the status and that the response broke off", err)
+	}
+}
+
+// TestASuccessThatBreaksOffIsAnError: what is missing can say otherwise. An empty
+// answer that is meant to be empty is complete.
+func TestASuccessThatBreaksOffIsAnError(t *testing.T) {
+	for _, tc := range []struct {
+		length, body string
+		ok           bool
+	}{
+		{"0", "", true},
+		{"2", "{}", true},
+		{"1000", "", false},
+		{"1000", "{}", false},
+	} {
+		c := newTestClient(t, func(w http.ResponseWriter, _ *http.Request) {
+			w.Header().Set("Content-Length", tc.length)
+			io.WriteString(w, tc.body)
+		})
+		if err := c.Delete(context.Background(), KindVolume, "v"); (err == nil) != tc.ok {
+			t.Errorf("Delete, %q of %s bytes: %v, want success %t", tc.body, tc.length, err, tc.ok)
+		}
+		if tc.body == "" {
+			continue // a result is missing either way
+		}
+		if _, err := c.Disconnect(context.Background(), KindVolume, "v", "h"); (err == nil) != tc.ok {
+			t.Errorf("Disconnect, %q of %s bytes: %v, want success %t", tc.body, tc.length, err, tc.ok)
+		}
+	}
+}
+
+// TestAFailureOverTheLimitSaysItWasCutOff: what was cut can be the warning that
+// a fence was dropped.
+func TestAFailureOverTheLimitSaysItWasCutOff(t *testing.T) {
+	c := newTestClient(t, func(w http.ResponseWriter, r *http.Request) {
+		w.WriteHeader(http.StatusConflict)
+		io.WriteString(w, `{"error":"`+strings.Repeat("x", maxResultBody)+`","warning":"the fence is DOWN"}`)
+	})
+	_, err := c.ClearReservation(context.Background(), KindVolume, "v", "v")
+	var e *Error
+	if !errors.As(err, &e) || e.StatusCode != http.StatusConflict {
+		t.Fatalf("want *Error with the status, got %.200v", err)
+	}
+	if !strings.Contains(e.Message, "cut off") || len(e.Message) > maxErrorBody {
+		t.Errorf("%d byte message does not say it was cut off, or is over the cap", len(e.Message))
 	}
 }
 
@@ -452,23 +666,9 @@ func TestCreateReportsCreatedFromTheStatusCode(t *testing.T) {
 	}
 }
 
-// TestFencingWarningSurvivesAFailedMutation.
-//
-// The appliance attaches the warning to the FAILURE response deliberately: a
-// disconnect can be durable before the reconcile that follows it fails, so the
-// fence is already gone and the caller still has to be told. This client threw
-// that away -- it decoded only "error" and "code" from an error body, and left
-// the result struct zero -- so the one message saying "initiators this was
-// fencing can write NOW" was lost at exactly the moment it was true.
-//
-// Worse than lost: retrying takes the appliance's idempotent path, which
-// succeeds and says nothing, so the information could not be recovered
-// through the API at all.
+// TestFencingWarningSurvivesAFailedMutation: the change can be durable, and the
+// fence gone, when the call fails. Repeating it then succeeds without a warning.
 func TestFencingWarningSurvivesAFailedMutation(t *testing.T) {
-	// The real warning text contains quotes, so the body is MARSHALLED rather
-	// than pasted together: the first version of this test built it by
-	// concatenation, produced invalid JSON, and failed against a correct fix
-	// because the client fell back to treating the whole body as a message.
 	const warning = `disconnecting host "holder" RELEASED the SCSI-3 reservation it held`
 	raw, err := json.Marshal(map[string]string{
 		"error": "reconcile failed", "code": "internal", "warning": warning,
@@ -558,74 +758,5 @@ func TestFailedMutationWithoutAWarning(t *testing.T) {
 	}
 	if e.StatusCode != http.StatusConflict || e.Code != "configuration_mismatch" {
 		t.Errorf("the status and code must survive: %+v", e)
-	}
-}
-
-// TestHealthDecodesWithheldAsAList: the appliance can withhold more than one
-// object at a time, so it emits an array. A scalar field here decoded to the
-// zero value against that array, losing the verdict's cause at exactly the
-// moment a failed clear had withheld something.
-func TestHealthDecodesWithheldAsAList(t *testing.T) {
-	c := newTestClient(t, func(w http.ResponseWriter, r *http.Request) {
-		io.WriteString(w, `{"status":"warning","withheld_after_failed_clear":["vol-a","vol-b"]}`)
-	})
-
-	h, err := c.Health(context.Background())
-	if err != nil {
-		t.Fatalf("a warning body carrying a withheld list must decode: %v", err)
-	}
-	if len(h.Withheld) != 2 {
-		t.Fatalf("withheld_after_failed_clear did not decode: %+v", h.Withheld)
-	}
-	if h.Withheld[0] != "vol-a" || h.Withheld[1] != "vol-b" {
-		t.Errorf("withheld = %v", h.Withheld)
-	}
-}
-
-// TestHealthDecodesTheBackupSignal is the regression test for a signal the
-// client silently dropped.
-//
-// db_backup_failing was the one field the appliance emits that had no member
-// on Health, so encoding/json discarded it. Combined with the appliance
-// deliberately leaving status "ok" -- correctly, since the tree and the
-// database agree and every operation is still safe -- a consumer polling
-// through this client saw a healthy appliance with every field empty, and had
-// no path by which to notice that the documented "restore a backup" recovery
-// had quietly stopped being possible.
-func TestHealthDecodesTheBackupSignal(t *testing.T) {
-	c := newTestClient(t, func(w http.ResponseWriter, r *http.Request) {
-		io.WriteString(w, `{"status":"ok","db_backup_failing":"link /db.bak: no space left on device"}`)
-	})
-
-	h, err := c.Health(context.Background())
-	if err != nil {
-		t.Fatal(err)
-	}
-	if h.Status != "ok" {
-		t.Errorf("status = %q, want ok -- a failing backup is deliberately not "+
-			"part of the verdict, which is exactly why the field must decode", h.Status)
-	}
-	if h.DBBackupFailing == "" {
-		t.Fatal("db_backup_failing was dropped on decode; a consumer cannot " +
-			"distinguish this appliance from a healthy one")
-	}
-	if !strings.Contains(h.DBBackupFailing, "no space left") {
-		t.Errorf("the reason must survive decode, got %q", h.DBBackupFailing)
-	}
-}
-
-// TestHealthLeavesTheBackupSignalEmptyWhenAbsent is the counter-test: the
-// field must not become permanent background noise on a healthy appliance.
-func TestHealthLeavesTheBackupSignalEmptyWhenAbsent(t *testing.T) {
-	c := newTestClient(t, func(w http.ResponseWriter, r *http.Request) {
-		io.WriteString(w, `{"status":"ok"}`)
-	})
-
-	h, err := c.Health(context.Background())
-	if err != nil {
-		t.Fatal(err)
-	}
-	if h.DBBackupFailing != "" {
-		t.Errorf("db_backup_failing = %q for a body that did not carry it", h.DBBackupFailing)
 	}
 }
