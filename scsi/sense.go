@@ -139,8 +139,10 @@ func parseSense(b []byte) *Sense {
 	s := &Sense{Raw: append([]byte(nil), b...)}
 	switch b[0] & 0x7f {
 	case 0x70, 0x71: // fixed
-		if len(b) <= 13 {
-			return s // too short to carry ASC/ASCQ: decoded nothing
+		// Byte 7 counts the sense bytes that follow it. ASC/ASCQ at 12 and 13
+		// are padding unless it covers them, however long the buffer is.
+		if len(b) <= 13 || b[7] < 6 {
+			return s
 		}
 		s.Key = b[2] & 0x0f
 		s.ASC, s.ASCQ = b[12], b[13]

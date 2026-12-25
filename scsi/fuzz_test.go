@@ -115,7 +115,7 @@ func FuzzParseReadReservation(f *testing.F) {
 func FuzzParseSense(f *testing.F) {
 	// Fixed format, NOT READY / LOGICAL UNIT COMMUNICATION FAILURE (2/08h/00h).
 	fixed := make([]byte, 18)
-	fixed[0], fixed[2], fixed[12], fixed[13] = 0x70, 0x02, 0x08, 0x00
+	fixed[0], fixed[2], fixed[7], fixed[12], fixed[13] = 0x70, 0x02, 10, 0x08, 0x00
 	f.Add(fixed)
 
 	// Descriptor format, same condition.
@@ -125,7 +125,7 @@ func FuzzParseSense(f *testing.F) {
 
 	// Unit attention, fixed.
 	ua := make([]byte, 18)
-	ua[0], ua[2], ua[12], ua[13] = 0x70, 0x06, 0x29, 0x00
+	ua[0], ua[2], ua[7], ua[12], ua[13] = 0x70, 0x06, 10, 0x29, 0x00
 	f.Add(ua)
 
 	f.Add([]byte{})

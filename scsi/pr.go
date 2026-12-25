@@ -99,9 +99,10 @@ const prOutParamLen = 24
 
 // Keys is the answer to PERSISTENT RESERVE IN / READ KEYS.
 type Keys struct {
-	// Generation is PRGENERATION, which the device increments on every
-	// registration change. It is how a caller detects that something moved
-	// between two reads without having to diff the key list.
+	// Generation is PRGENERATION. A different value between two reads means
+	// something changed; the same value does not prove that nothing did,
+	// because LIO does not advance it when an initiator unregisters. Compare
+	// the keys.
 	Generation uint32   `json:"generation"`
 	Keys       []uint64 `json:"keys"`
 	Result     Result   `json:"result"`
@@ -223,29 +224,45 @@ func (d *Device) ReadReservation() (Reservation, error) {
 // An ADDITIONAL LENGTH of 0 means no reservation is held. That is an ANSWER,
 // with a GOOD status -- not a failure. Conflating it with an error would make
 // "nobody holds this" indistinguishable from "the command did not work", which
-// is exactly the distinction a fencing check rests on.
+// is exactly the distinction a fencing check rests on. Otherwise there is
+// exactly one 16-byte descriptor; anything else is refused rather than read as a
+// reservation, since it would report a fence nobody established.
 func parseReadReservation(data []byte) (held bool, key uint64, scope uint8, typ ReservationType, err error) {
 	if len(data) < 8 {
 		return false, 0, 0, 0, fmt.Errorf(
 			"scsi: READ RESERVATION returned %d bytes, want at least 8", len(data))
 	}
-	addLen := int(binary.BigEndian.Uint32(data[4:8]))
+	addLen := binary.BigEndian.Uint32(data[4:8])
 	if addLen == 0 {
 		return false, 0, 0, 0, nil
 	}
-	if addLen < 16 || len(data) < 24 {
+	if addLen != 16 || len(data) < 24 {
 		return false, 0, 0, 0, fmt.Errorf(
 			"scsi: READ RESERVATION additional length %d with %d bytes transferred",
 			addLen, len(data))
 	}
-	return true, binary.BigEndian.Uint64(data[8:16]), data[21] >> 4, ReservationType(data[21] & 0x0f), nil
+	scope, typ = data[21]>>4, ReservationType(data[21]&0x0f)
+	if scope != scopeLU || !typ.Valid() {
+		return false, 0, 0, 0, fmt.Errorf(
+			"scsi: READ RESERVATION reported scope %#x and %v, which SPC-6 does not define", scope, typ)
+	}
+	// An All Registrants reservation has no single holder, so its key is zero.
+	// No holder of any other type can have that key: it means unregistered.
+	key = binary.BigEndian.Uint64(data[8:16])
+	allRegistrants := typ == TypeWriteExclusiveAllRegistrants || typ == TypeExclusiveAccessAllRegistrants
+	if (key == 0) != allRegistrants {
+		return false, 0, 0, 0, fmt.Errorf(
+			"scsi: READ RESERVATION reported key %#x for %v, which SPC-6 does not allow", key, typ)
+	}
+	return true, key, scope, typ, nil
 }
 
 // Register registers key for this initiator (I_T nexus), replacing oldKey.
 //
-// aptpl requests that the registration persist across a target power loss. It
-// is the whole basis of this project's reboot-persistence behaviour: without
-// it the kernel keeps nothing.
+// aptpl asks the target to keep reservations across a power loss. It applies to
+// the whole logical unit, not to this registration: the last REGISTER accepted
+// decides, so passing false stops persistence for every initiator and discards
+// what was saved. Every initiator sharing a device must pass the same value.
 //
 // ignoreExisting selects REGISTER AND IGNORE EXISTING KEY, which registers
 // unconditionally rather than requiring oldKey to match. Callers registering
@@ -260,6 +277,11 @@ func (d *Device) Register(oldKey, key uint64, aptpl, ignoreExisting bool) (Resul
 }
 
 // Reserve takes a reservation of the given type using an existing registration.
+//
+// GOOD means the reservation is in force now, not that it will survive the
+// target losing power. LIO rewrites its saved copy in place without syncing it,
+// and answers GOOD to Reserve, Release and both preempts even when that write
+// fails.
 func (d *Device) Reserve(key uint64, resType ReservationType) (Result, error) {
 	if !resType.Valid() {
 		return Result{}, errBadResType("reserve", resType)
@@ -280,8 +302,13 @@ func (d *Device) Clear(key uint64) (Result, error) {
 	return d.prOut(proClear, 0, 0, key, 0, false)
 }
 
-// Preempt removes victim's registration (and any reservation it holds) in
-// favour of key's holder.
+// Preempt removes victim's registration. If victim holds the reservation, key's
+// holder takes it over with resType.
+//
+// Otherwise no reservation is created and resType is ignored, except that a
+// victim of zero replaces an All Registrants reservation.
+// With none in place nobody is excluded, victim included, so follow with
+// ReadReservation, and Reserve if nothing is held.
 //
 // It does NOT terminate commands the victim has already issued. For fencing a
 // node that may have I/O in flight -- which is the realistic cluster case --
@@ -293,8 +320,9 @@ func (d *Device) Preempt(key, victim uint64, resType ReservationType) (Result, e
 	return d.prOut(proPreempt, scopeLU, resType, key, victim, false)
 }
 
-// PreemptAndAbort removes victim's registration AND aborts the victim's
-// outstanding tasks (SPC-6 5.14.11.4). This is the fencing operation a cluster
+// PreemptAndAbort is Preempt that also aborts the victim's outstanding tasks
+// (SPC-6 5.14.11.4), and like it creates no reservation where victim held none.
+// This is the fencing operation a cluster
 // actually wants: plain PREEMPT excludes subsequent commands but permits
 // already-accepted ones to complete, so a victim write in flight when the
 // fence lands can still reach the medium.
@@ -311,8 +339,12 @@ func (d *Device) PreemptAndAbort(key, victim uint64, resType ReservationType) (R
 }
 
 // Unregister removes this initiator's registration by registering key 0.
-func (d *Device) Unregister(key uint64) (Result, error) {
-	return d.prOut(proRegister, 0, 0, key, 0, false)
+//
+// aptpl sets persistence for the whole logical unit, as in Register. Pass true
+// where the device's reservations persist: false would discard the other
+// initiators' saved registrations along with this one.
+func (d *Device) Unregister(key uint64, aptpl bool) (Result, error) {
+	return d.prOut(proRegister, 0, 0, key, 0, aptpl)
 }
 
 // prOut issues a PERSISTENT RESERVE OUT.

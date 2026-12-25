@@ -26,10 +26,13 @@ func (e *StatusError) Error() string {
 // UnitAttention reports whether the device declined with a UNIT ATTENTION,
 // the one-shot condition raised after a preemption, reset or topology change.
 //
-// It is cleared by being reported, so the correct response is to reissue the
-// command once, not to treat it as a failure. MEASURED on the lab: after
-// PREEMPT the victim sees sense 6/2Ah/05h (REGISTRATIONS PREEMPTED) on its
-// next command, and the real status on the one after.
+// By default it is cleared by being reported, so reissue the command rather
+// than treat it as a failure. Bound the retries: a device whose unit attention
+// interlock is enabled can report it without clearing it.
+//
+// MEASURED on the lab: after PREEMPT the victim sees sense 6/2Ah/05h
+// (REGISTRATIONS PREEMPTED) on its next command, and the real status on the one
+// after.
 func (e *StatusError) UnitAttention() bool {
 	return e.Sense != nil && e.Sense.UnitAttention()
 }

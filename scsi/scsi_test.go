@@ -1,7 +1,9 @@
 package scsi
 
 import (
+	"bytes"
 	"encoding/binary"
+	"errors"
 	"strings"
 	"testing"
 	"unsafe"
@@ -174,6 +176,27 @@ func TestReadReservationParsing(t *testing.T) {
 	if !held || key != 0xdead || scope != 0 || typ != TypeWriteExclusiveRegistrantsOnly {
 		t.Errorf("held=%v key=%#x scope=%d type=%d; want held, dead, 0, 5", held, key, scope, typ)
 	}
+
+	// All Registrants reservations report key zero.
+	binary.BigEndian.PutUint64(full[8:16], 0)
+	full[21] = byte(TypeWriteExclusiveAllRegistrants)
+	if held, _, _, _, err := parseReadReservation(full); err != nil || !held {
+		t.Errorf("a zero key read as held=%v, %v; want held", held, err)
+	}
+
+	for name, damage := range map[string]func([]byte) []byte{
+		"two descriptors": func(b []byte) []byte { b[7] = 32; return b },
+		"short length":    func(b []byte) []byte { b[7] = 15; return b },
+		"truncated":       func(b []byte) []byte { return b[:23] },
+		"undefined type":  func(b []byte) []byte { b[21] = 0x02; return b },
+		"undefined scope": func(b []byte) []byte { b[21] = 0x17; return b },
+		"no holder's key": func(b []byte) []byte { b[21] = 0x05; return b },
+		"key for all":     func(b []byte) []byte { b[15] = 1; return b },
+	} {
+		if held, _, _, _, err := parseReadReservation(damage(bytes.Clone(full))); err == nil || held {
+			t.Errorf("%s: held=%v, %v; want an error", name, held, err)
+		}
+	}
 }
 
 // TestPROutParameterList pins the PERSISTENT RESERVE OUT parameter list
@@ -220,6 +243,7 @@ func TestSenseParsing(t *testing.T) {
 	fixed := make([]byte, 18)
 	fixed[0] = 0x70
 	fixed[2] = 0x06 // UNIT ATTENTION
+	fixed[7] = 10   // additional sense length
 	fixed[12], fixed[13] = 0x2a, 0x04
 	s := parseSense(fixed)
 	if s == nil || s.Key != SenseUnitAttention || s.ASC != 0x2a || s.ASCQ != 0x04 {
@@ -269,22 +293,32 @@ func TestConflictIsAComparison(t *testing.T) {
 // initiator's very next command reports the one-shot UNIT ATTENTION instead of
 // answering.
 func TestReadKeysDeclineIsNotAnEmptyList(t *testing.T) {
-	ua := &StatusError{Op: "READ KEYS", Result: Result{
-		Status:     StatusCheckCondition,
-		StatusName: StatusName(StatusCheckCondition),
+	read := func(r Result) *StatusError {
+		t.Helper()
+		d := &Device{answer: func([]byte, []byte) (Result, error) { return r, nil }}
+		_, err := d.ReadKeys()
+		var se *StatusError
+		if !errors.As(err, &se) {
+			t.Fatalf("a declined READ KEYS returned %v, want a StatusError", err)
+		}
+		if _, err := d.ReadReservation(); !errors.As(err, new(*StatusError)) {
+			t.Fatalf("a declined READ RESERVATION returned %v, want a StatusError", err)
+		}
+		return se
+	}
+
+	ua := read(Result{
+		Status: StatusCheckCondition,
 		// Built by the parser from a real fixed-format buffer rather than by
 		// hand, so the test cannot pass on a Sense the parser would never
 		// produce.
 		Sense: senseOf(0x70, SenseUnitAttention, 0x2a, 0x05),
-	}}
+	})
 	if !ua.UnitAttention() {
 		t.Error("sense key 6 after a preemption is a UNIT ATTENTION and must be retryable")
 	}
-	if ua.Error() == "" {
-		t.Error("the error must describe itself")
-	}
 
-	conflict := &StatusError{Op: "READ KEYS", Result: Result{Status: StatusReservationConflict}}
+	conflict := read(Result{Status: StatusReservationConflict})
 	if conflict.UnitAttention() {
 		t.Error("a reservation conflict is not a unit attention -- retrying it forever " +
 			"would hang a fencing check that should have concluded")
@@ -305,21 +339,31 @@ func TestReadKeysDeclineIsNotAnEmptyList(t *testing.T) {
 // 0x05 was absent from the first version of this package, a silent regression
 // against the shell suites it replaced (`sg_persist --out --preempt-abort`).
 func TestPreemptAndAbortServiceAction(t *testing.T) {
-	cdb, params := prOutBytes(proPreemptAndAbort, scopeLU,
-		TypeWriteExclusiveRegistrantsOnly, 0xaaaa, 0xbbbb, false)
-	if cdb[1] != 0x05 {
-		t.Errorf("service action 0x%02x, want 0x05 (PREEMPT AND ABORT)", cdb[1])
-	}
-	if got := binary.BigEndian.Uint64(params[0:8]); got != 0xaaaa {
-		t.Errorf("reservation key %#x, want the preemptor's aaaa", got)
-	}
-	if got := binary.BigEndian.Uint64(params[8:16]); got != 0xbbbb {
-		t.Errorf("service action key %#x, want the victim's bbbb", got)
-	}
-	// And the two must not be the same service action.
-	plain, _ := prOutBytes(proPreempt, scopeLU, TypeWriteExclusiveRegistrantsOnly, 1, 2, false)
-	if plain[1] == cdb[1] {
-		t.Error("PREEMPT and PREEMPT AND ABORT must be distinct service actions")
+	var cdb, params []byte
+	d := &Device{answer: func(c, p []byte) (Result, error) {
+		cdb, params = c, p
+		return Result{}, nil
+	}}
+	for _, tc := range []struct {
+		name string
+		op   func(key, victim uint64, t ReservationType) (Result, error)
+		sa   byte
+	}{
+		{"PREEMPT", d.Preempt, 0x04},
+		{"PREEMPT AND ABORT", d.PreemptAndAbort, 0x05},
+	} {
+		if _, err := tc.op(0xaaaa, 0xbbbb, TypeWriteExclusiveRegistrantsOnly); err != nil {
+			t.Fatal(err)
+		}
+		if cdb[1] != tc.sa {
+			t.Errorf("%s: service action 0x%02x, want 0x%02x", tc.name, cdb[1], tc.sa)
+		}
+		if got := binary.BigEndian.Uint64(params[0:8]); got != 0xaaaa {
+			t.Errorf("%s: reservation key %#x, want the preemptor's aaaa", tc.name, got)
+		}
+		if got := binary.BigEndian.Uint64(params[8:16]); got != 0xbbbb {
+			t.Errorf("%s: service action key %#x, want the victim's bbbb", tc.name, got)
+		}
 	}
 }
 
@@ -353,10 +397,18 @@ func TestReadCapacity16CDB(t *testing.T) {
 	binary.BigEndian.PutUint64(data[0:8], 16383)
 	binary.BigEndian.PutUint32(data[8:12], 4096)
 
-	c := Capacity{
-		LastLBA:     binary.BigEndian.Uint64(data[0:8]),
-		BlockLength: binary.BigEndian.Uint32(data[8:12]),
-		LBPPBExp:    data[13] & 0x0f,
+	var cdb []byte
+	d := &Device{answer: func(c, _ []byte) (Result, error) {
+		cdb = c
+		return Result{Data: data}, nil
+	}}
+	c, err := d.ReadCapacity16()
+	if err != nil {
+		t.Fatal(err)
+	}
+	want := []byte{0x9e, 0x10, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 32, 0, 0}
+	if !bytes.Equal(cdb, want) {
+		t.Errorf("CDB %x, want %x", cdb, want)
 	}
 	// LastLBA+1, not LastLBA: an off-by-one here shows up as a capacity one
 	// block short, which looks like a rounding bug anywhere else.
@@ -404,6 +456,8 @@ func TestUndecodableSenseIsNotNoSense(t *testing.T) {
 	}{
 		{"unknown response code", []byte{0x0f, 0, 0, 0}},
 		{"fixed format truncated before ASC", []byte{0x70, 0, 0x06, 0}},
+		{"fixed format declaring too little to reach ASCQ",
+			[]byte{0x70, 0, 0x06, 0, 0, 0, 0, 5, 0, 0, 0, 0, 0x2a, 0x05}},
 		{"descriptor format truncated before ASC", []byte{0x72, 0x06}},
 	} {
 		s := parseSense(tc.buf)
@@ -620,6 +674,29 @@ func TestConflictRequiresACleanTransport(t *testing.T) {
 		}
 		if r.OK() {
 			t.Errorf("%s: reported OK", name)
+		}
+	}
+}
+
+// TestUnregisterCarriesAPTPL: the bit applies to the whole logical unit, so an
+// Unregister that always cleared it would discard every other initiator's
+// saved registration.
+func TestUnregisterCarriesAPTPL(t *testing.T) {
+	for _, aptpl := range []bool{true, false} {
+		var cdb, params []byte
+		d := &Device{answer: func(c, p []byte) (Result, error) {
+			cdb, params = c, p
+			return Result{}, nil
+		}}
+		if _, err := d.Unregister(0xaaaa, aptpl); err != nil {
+			t.Fatal(err)
+		}
+		if cdb[1] != proRegister || binary.BigEndian.Uint64(params[0:8]) != 0xaaaa ||
+			binary.BigEndian.Uint64(params[8:16]) != 0 {
+			t.Errorf("not an unregister: cdb %x params %x", cdb, params)
+		}
+		if got := params[20]&0x01 != 0; got != aptpl {
+			t.Errorf("Unregister(aptpl=%v) sent APTPL=%v", aptpl, got)
 		}
 	}
 }
