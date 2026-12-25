@@ -3,43 +3,27 @@ package lio
 import (
 	"errors"
 	"fmt"
+	"maps"
 	"net/netip"
+	"os"
+	"path/filepath"
+	"slices"
 	"time"
 )
 
-// Incremental reconcile.
-//
-// Sync is a full-tree reconcile: it applies every object in the desired
-// config, reads the entire live tree back, and prunes whatever is absent.
-// That is the right primitive for startup replay and for recovering from
-// drift, but it makes a single-object change cost O(total objects) — and a
-// caller that reconciles on every mutation therefore gets slower as unrelated
-// objects accumulate.
-//
-// Diff + ApplyDelta are the scoped counterpart, for a caller that already
-// knows what changed because it holds the desired state itself. The saving is
-// not a micro-optimisation: on a 200-volume tree a full Sync spends ~85ms
-// reading the tree back purely so prune can discover that it has nothing to
-// do, plus ~60-80ms re-walking objects that did not change.
-//
-// This does NOT replace Sync. A delta is only as good as the caller's belief
-// about what is live, so the full reconcile remains the authority and must
-// still run at startup and whenever that belief may be wrong.
+// A full Sync reads the whole live tree back and visits every object, so its
+// cost grows with the tree: on one of 200 volumes, about 85 ms to read it and
+// 60 to 80 ms to visit objects that didn't change. Diff and ApplyDelta are for
+// a caller that knows what changed. They don't replace Sync, which alone finds
+// out what is live, and must run at startup and whenever the caller's view may
+// be wrong.
 
-// ErrStaleScope reports that a delta refers to objects that are no longer
-// present, so the caller's view of the live tree is out of date. The correct
-// response is a full Sync, not a retry: only Sync can rediscover what is
-// actually there.
+// ErrStaleScope reports that the live tree isn't what a delta was computed
+// against. A retry won't help; a Sync will.
 var ErrStaleScope = errors.New("lio: delta scope is stale")
 
-// Delta is an incremental change to a live tree, as computed by Diff and
-// applied by ApplyDelta.
-//
-// It exists so the two halves travel together and cannot be confused with the
-// desired config: ApplyDelta previously took two adjacent Config parameters,
-// which transpose silently — and transposing them reproduced exactly the
-// fail-open this guard was added to close, because the narrower value passed
-// as `desired` weakens the staleness check.
+// Delta is an incremental change to a live tree, computed by Diff and applied
+// by ApplyDelta.
 type Delta struct {
 	Add    Config    // objects to create or update, applied like Apply
 	Remove RemoveSet // objects to remove, in reverse dependency order
@@ -72,12 +56,9 @@ type ACLRef struct {
 	Initiator string
 }
 
-// RemoveSet names individual objects to remove. Order within the set does
-// not matter; ApplyDelta removes them in the same reverse dependency order
-// prune uses (mapped LUNs → ACLs → LUNs → backstores), because an incoming
-// mapped-LUN symlink holds a configfs reference on the TPG LUN it points at
-// and a LUN holds one on its backstore — removing them out of order fails
-// EBUSY.
+// RemoveSet names objects to remove. Their order here doesn't matter:
+// ApplyDelta removes mapped LUNs, ACLs, LUNs and then backstores, since the
+// kernel refuses with EBUSY to remove an object that another links to.
 type RemoveSet struct {
 	MappedLUNs []MappedLUNRef
 	ACLs       []ACLRef
@@ -90,29 +71,15 @@ func (r RemoveSet) Empty() bool {
 	return len(r.MappedLUNs) == 0 && len(r.ACLs) == 0 && len(r.LUNs) == 0 && len(r.Backstores) == 0
 }
 
-func (r RemoveSet) count() int {
-	return len(r.MappedLUNs) + len(r.ACLs) + len(r.LUNs) + len(r.Backstores)
-}
-
-// Diff computes the incremental change from prev to next.
+// Diff computes the change from prev to next. Like the config of an Apply, what
+// is in d.Add is created or updated, and is complete: a LUN in it comes with
+// its backstore, even one that didn't change.
 //
-// It returns a Delta -- the objects to create-or-update (d.Add) and the
-// objects to remove (d.Remove) -- and whether the change is expressible as a
-// delta at all.
-//
-// d.Add is applied with the same ensure* primitives as Apply -- additive and
-// idempotent, never removing anything -- but ApplyDelta is NOT Apply: it does
-// not call Config.Validate (a partial config cannot satisfy it, since
-// Validate requires every LUN's backstore to be present in the same config)
-// and it does not verify restored SCSI-3 PR registrations. See ApplyDelta.
-//
-// ok is false when the difference touches structure this deliberately does
-// not attempt incrementally: targets appearing or disappearing, TPGs
-// appearing or disappearing, portal or TPG-attribute changes. Those are rare,
-// cheap relative to a whole reconcile, and each has ordering subtleties that
-// are not worth duplicating outside Sync. A caller MUST fall back to a full
-// Sync when ok is false — treating it as "nothing to do" would silently
-// diverge from the desired state.
+// ok is false if a delta can't express the change, and the caller must then use
+// Sync. That is so when targets, TPGs, portals, TPG attributes or an enable
+// flag change, when a backstore keeps its name but changes type or HBA, and
+// when a TPG LUN changes backstore, which revokes mapped LUNs that didn't
+// change.
 func Diff(prev, next Config) (d Delta, ok bool) {
 	var add Config
 	var rm RemoveSet
@@ -126,8 +93,6 @@ func Diff(prev, next Config) (d Delta, ok bool) {
 		k := backstoreKey(b)
 		nextBS[k] = true
 		if old, had := prevBS[k]; !had || !backstoreEqual(old, b) {
-			// New, or changed (a resize alters Size). Apply handles both:
-			// create, or reconcile the mutable attributes of a live object.
 			add.Backstores = append(add.Backstores, b)
 		}
 	}
@@ -136,12 +101,8 @@ func Diff(prev, next Config) (d Delta, ok bool) {
 			rm.Backstores = append(rm.Backstores, b)
 		}
 	}
-	// A backstore identity is Type+HBA+Name, but a LUN references it by NAME
-	// alone. So a backstore that keeps its name while moving Type or HBA is
-	// added under the new key and removed under the old one, while its LUN
-	// record is unchanged and therefore never re-emitted -- leaving the LUN
-	// still pointing at the object being removed, which fails EBUSY.
-	// Refuse rather than emit a delta that cannot be applied.
+	// A LUN names its backstore only by name, so it would keep pointing at the
+	// old object, whose removal would then fail with EBUSY.
 	for _, b := range next.Backstores {
 		if movedIdentity(prevBS, b) {
 			return Delta{}, false
@@ -169,11 +130,14 @@ func Diff(prev, next Config) (d Delta, ok bool) {
 		for _, ng := range nt.TPGs {
 			pg, had := prevG[ng.Tag]
 			if !had || pg.Enable != ng.Enable ||
-				!sameStringMap(pg.Attributes, ng.Attributes) ||
+				!maps.Equal(pg.Attributes, ng.Attributes) ||
 				!samePortals(pg.Portals, ng.Portals) {
 				return Delta{}, false
 			}
-			ag, changed := diffTPG(nt.IQN, pg, ng, &rm)
+			ag, changed, ok := diffTPG(nt.IQN, pg, ng, &rm)
+			if !ok {
+				return Delta{}, false
+			}
 			if changed {
 				addTPGs = append(addTPGs, ag)
 			}
@@ -182,21 +146,12 @@ func Diff(prev, next Config) (d Delta, ok bool) {
 			add.Targets = append(add.Targets, Target{IQN: nt.IQN, TPGs: addTPGs})
 		}
 	}
-	// Every LUN in the delta must be accompanied by the backstore it names,
-	// even when that backstore is UNCHANGED. ensureLUN resolves the name
-	// through the config it is given, so a LUN pointing at an untouched
-	// backstore would otherwise fail with "references unknown backstore" --
-	// a delta that Diff called expressible but ApplyDelta cannot apply.
-	//
-	// This keeps `add` self-contained, which is the property callers
-	// reasonably expect. Re-including an unchanged backstore is cheap:
-	// ensureBackstore takes its already-configured early return.
 	addReferencedBackstores(&add, next)
 	return Delta{Add: add, Remove: rm}, true
 }
 
-// addReferencedBackstores ensures every backstore named by a LUN in add is
-// present in add.Backstores, pulling unchanged ones from next.
+// addReferencedBackstores adds to add the backstores that its LUNs name, from
+// next. ensureLUN looks them up there.
 func addReferencedBackstores(add *Config, next Config) {
 	have := map[string]bool{}
 	for _, b := range add.Backstores {
@@ -214,7 +169,7 @@ func addReferencedBackstores(add *Config, next Config) {
 				}
 				b, ok := byName[l.Backstore]
 				if !ok {
-					continue // Validate/ensureLUN will report it
+					continue // Validate will report it
 				}
 				add.Backstores = append(add.Backstores, b)
 				have[l.Backstore] = true
@@ -223,23 +178,14 @@ func addReferencedBackstores(add *Config, next Config) {
 	}
 }
 
-// diffTPG computes the within-TPG delta, appending removals to rm.
+// diffTPG computes the change within a TPG, adding removals to rm. ok is false
+// if an existing LUN changed backstore; see Diff.
 //
-// The returned TPG carries only the LUNs and ACLs that need applying, so
-// ensureTPG does not re-walk state Diff has already established is
-// unchanged. Attributes and Portals are left empty deliberately: ensureTPG
-// iterates those, so empty means "touch nothing".
-//
-// Enable is NOT in that category and MUST be carried. ensureTPG always
-// writes the enable flag from the value it is given, so a zero TPG would
-// write enable=0 and disable the target on every incremental apply --
-// existing sessions survive, so the damage is invisible until the next
-// login times out. Diff has already proven prev.Enable == next.Enable
-// (otherwise it reports !ok), so passing it through costs one read and
-// no write.
-func diffTPG(iqn string, prev, next TPG, rm *RemoveSet) (TPG, bool) {
-	out := TPG{Tag: next.Tag, Enable: next.Enable}
-	changed := false
+// The TPG it returns has only the LUNs and ACLs to apply. Enable is what both
+// have: ensureTargets always writes it, so leaving it false would disable the
+// TPG.
+func diffTPG(iqn string, prev, next TPG, rm *RemoveSet) (out TPG, changed, ok bool) {
+	out = TPG{Tag: next.Tag, Enable: next.Enable}
 
 	prevLUN := map[int]LUN{}
 	for _, l := range prev.LUNs {
@@ -248,7 +194,11 @@ func diffTPG(iqn string, prev, next TPG, rm *RemoveSet) (TPG, bool) {
 	nextLUN := map[int]bool{}
 	for _, l := range next.LUNs {
 		nextLUN[l.Index] = true
-		if old, had := prevLUN[l.Index]; !had || old != l {
+		old, had := prevLUN[l.Index]
+		if had && old != l {
+			return TPG{}, false, false
+		}
+		if !had {
 			out.LUNs = append(out.LUNs, l)
 			changed = true
 		}
@@ -300,11 +250,11 @@ func diffTPG(iqn string, prev, next TPG, rm *RemoveSet) (TPG, bool) {
 			rm.ACLs = append(rm.ACLs, ACLRef{IQN: iqn, Tag: prev.Tag, Initiator: iqnKey})
 		}
 	}
-	return out, changed
+	return out, changed, true
 }
 
-// movedIdentity reports whether a backstore with the same NAME existed
-// previously under a different configfs identity (Type or HBA).
+// movedIdentity reports whether prev has a backstore of the same name with
+// another type or HBA.
 func movedIdentity(prev map[string]Backstore, b Backstore) bool {
 	for k, p := range prev {
 		if p.Name == b.Name && k != backstoreKey(b) {
@@ -314,35 +264,12 @@ func movedIdentity(prev map[string]Backstore, b Backstore) bool {
 	return false
 }
 
-// backstoreEqual compares two backstore specs. Backstore is not comparable
-// with == because it carries an Attributes map, and a shallow field compare
-// that skipped the map would miss a managed-attribute change (block_size,
-// emulate_write_cache) and silently drop it from the delta.
 func backstoreEqual(a, b Backstore) bool {
 	return a.Type == b.Type && a.HBA == b.HBA && a.Name == b.Name &&
 		a.Dev == b.Dev && a.Size == b.Size && a.WWN == b.WWN &&
 		a.BufferedIO == b.BufferedIO &&
 		a.VendorID == b.VendorID && a.ProductID == b.ProductID &&
-		a.Revision == b.Revision && sameStringMap(a.Attributes, b.Attributes)
-}
-
-func sameStringMap(a, b map[string]string) bool {
-	if len(a) != len(b) {
-		return false
-	}
-	for k, v := range a {
-		// Test PRESENCE, not just value. `b[k] != v` returns the zero string
-		// for a missing key, so {"old": ""} and {"new": ""} compared equal --
-		// same length, both lookups zero. That silently classified a real
-		// attribute change as no change: for a TPG it skipped the required
-		// ok=false fallback, and for a backstore it dropped the changed
-		// object from the delta entirely.
-		bv, ok := b[k]
-		if !ok || bv != v {
-			return false
-		}
-	}
-	return true
+		a.Revision == b.Revision && maps.Equal(a.Attributes, b.Attributes)
 }
 
 func samePortals(a, b []Portal) bool {
@@ -364,107 +291,145 @@ func samePortals(a, b []Portal) bool {
 	return true
 }
 
-// ApplyDelta applies an incremental change: create/update everything in
-// d.Add, then remove everything in d.Remove.
+// ApplyDelta creates and updates what is in d.Add, then removes what is in
+// d.Remove, so that a mapped LUN moved to a new TPG LUN has it before the old
+// one goes.
 //
-// desired MUST be the caller's COMPLETE desired config — the same `next` the
-// delta was computed against, not a subset. It is what the staleness check
-// verifies against the live tree, so a narrower value silently weakens that
-// guard: this is exactly how an earlier version let a removal-only delta
-// succeed against a tree that had entirely vanished.
+// desired must be the complete config that d was computed for. First, all of it
+// that d doesn't add is looked for in the live tree, and ErrStaleScope returned
+// if something is missing. A tree that has been emptied would otherwise go
+// unnoticed, since removing what isn't there succeeds. It also returns
+// ErrStaleScope if an interrupted pass left a backstore unfinished, which Sync
+// and Apply take down first.
 //
-// Additions come first so that a change which re-points a mapped LUN at a new
-// TPG LUN has the new object in place before the old one goes away, and
-// removals run in reverse dependency order (mapped LUNs → ACLs → LUNs →
-// backstores) because each of those holds a configfs reference on the next.
-//
-// Like Sync it is fail-stop and NOT transactional: a failure leaves a
-// partially applied tree, and the caller is expected to converge by
-// re-reconciling. Unlike Sync it cannot discover objects the caller did not
-// know about, so it must not be the only reconcile a system ever performs.
-//
-// Two things Sync does that this does NOT, because a partial config cannot
-// support them:
-//
-//   - Config.Validate is not called. Callers that accept untrusted desired
-//     state must validate the WHOLE config themselves before diffing.
-//   - Restored SCSI-3 PR registrations are not verified, so the returned
-//     Report.APTPLUnbound is always nil -- which reads as "all bound". A
-//     caller that relies on that signal must call VerifyAPTPL explicitly;
-//     treating an empty value as reassurance is a fail-open.
+// Like Sync it stops at the first error and undoes nothing. A backstore that it
+// creates is held if its saved reservation can't be restored: see Report.Held.
+// It doesn't check registrations, so Report.APTPLUnbound is nil, which says
+// nothing; see VerifyAPTPL.
 func (m *Manager) ApplyDelta(desired Config, d Delta) (Report, error) {
 	var tm SyncTimings
-
-	// A delta only means anything against the tree the caller believes is
-	// there. Verify that belief before touching anything.
-	//
-	// The scope checked is DESIRED, not merely what appears in add. Checking
-	// add alone leaves the two most common shapes unguarded: a detach is
-	// removals-only and a no-op mutation is empty, so both skip an add-based
-	// check entirely -- and removals succeed vacuously, because Rmdir treats
-	// an already-absent path as success. The result was ApplyDelta reporting
-	// success against a tree that had completely vanished, after which the
-	// caller refreshes its cache and reports healthy while serving nothing.
-	//
-	// That is reachable without any bug here: reload the kernel modules, or
-	// wipe /sys/kernel/config/target, while the daemon runs. Before
-	// incremental reconcile every mutation rebuilt the whole tree, so this
-	// self-healed; refusing here lets the caller fall back to Sync and
-	// restores that.
-	if err := m.checkScope(desired); err != nil {
+	if err := desired.Validate(); err != nil {
 		return Report{}, err
 	}
 
-	a := &applyCtx{fs: m.fs, stateBackstores: map[string]Backstore{}, aptplRecords: m.aptplRecords}
+	a := m.newApplyCtx(desired)
+	if left, err := a.unfinished(); err != nil {
+		return Report{}, err
+	} else if len(left) > 0 {
+		return Report{}, fmt.Errorf("%w: the pass that created backstore/%s did not finish", ErrStaleScope, left[0].Name)
+	}
+	if err := m.checkSerials(desired); err != nil {
+		return Report{}, err
+	}
+	if err := m.checkScope(desired, d.Add); err != nil {
+		return Report{}, err
+	}
+
 	for _, b := range d.Add.Backstores {
-		a.stateBackstores[b.Name] = b
+		if !slices.ContainsFunc(desired.Backstores, func(o Backstore) bool { return backstoreEqual(o, b) }) {
+			return Report{}, errf(KindInvalidSpec, "apply-delta", "backstore/"+b.Name,
+				wrapf("the desired config has no such backstore"))
+		}
 	}
 
 	t0 := time.Now()
-	for _, b := range d.Add.Backstores {
-		if err := a.ensureBackstore(b); err != nil {
-			tm.Apply = time.Since(t0)
-			return Report{Changes: a.changes, Drift: a.drift, Timings: tm}, err
-		}
+	if err := a.ensureBackstores(d.Add.Backstores); err != nil {
+		tm.Apply = time.Since(t0)
+		return Report{Changes: a.changes, Drift: a.drift, Held: a.held, Timings: tm}, err
 	}
-	for _, t := range d.Add.Targets {
-		if err := a.ensureTarget(t); err != nil {
-			tm.Apply = time.Since(t0)
-			return Report{Changes: a.changes, Drift: a.drift, Timings: tm}, err
-		}
+	if err := a.ensureTargets(d.Add.Targets); err != nil {
+		tm.Apply = time.Since(t0)
+		return Report{Changes: a.changes, Drift: a.drift, Held: a.held, Timings: tm}, err
 	}
 	tm.Apply = time.Since(t0)
 
 	t0 = time.Now()
-	if err := a.applyRemovals(d.Remove); err != nil {
+	err := a.closeWrites(d.Remove, nil)
+	if err == nil {
+		err = a.applyRemovals(d.Remove)
+	}
+	if err != nil {
 		tm.Prune = time.Since(t0)
-		return Report{Changes: a.changes, Drift: a.drift, Timings: tm}, err
+		return Report{Changes: a.changes, Drift: a.drift, Held: a.held, Timings: tm}, err
 	}
 	tm.Prune = time.Since(t0)
 
-	return Report{Changes: a.changes, Drift: a.drift, Timings: tm}, nil
+	return Report{Changes: a.changes, Drift: a.drift, Held: a.held, Timings: tm}, nil
 }
 
-// checkScope reports ErrStaleScope if the targets/TPGs the desired config
-// relies on are not present, meaning an incremental apply would be reasoning
-// about a tree that no longer exists.
-func (m *Manager) checkScope(desired Config) error {
+// checkScope reports ErrStaleScope if an object of desired is absent and, unless
+// it is a TPG or portal, isn't in add.
+//
+// It only lists directories, so it costs far less than Sync. It doesn't detect
+// that an object was edited in place.
+func (m *Manager) checkScope(desired, add Config) error {
+	a := &applyCtx{fs: m.fs}
 	for _, t := range desired.Targets {
 		for _, g := range t.TPGs {
-			ok, err := m.fs.Exists(tpgPath(t.IQN, g.Tag)...)
-			if err != nil {
-				return errf(KindConfigfs, "apply-delta", "tpg/"+t.IQN, err)
+			id := tpgID(t.IQN, g.Tag)
+			if ok, err := m.fs.Exists(tpgPath(t.IQN, g.Tag)...); err != nil {
+				return errf(KindConfigfs, "apply-delta", id, err)
+			} else if !ok {
+				return fmt.Errorf("%w: %s is absent", ErrStaleScope, id)
 			}
-			if !ok {
-				return fmt.Errorf("%w: tpg/%s/tpgt_%d is absent, so this delta "+
-					"describes a tree that no longer exists", ErrStaleScope, t.IQN, g.Tag)
+			for _, p := range g.Portals {
+				if name, err := a.portalName(t.IQN, g.Tag, p); err != nil {
+					return errf(KindConfigfs, "apply-delta", "portal/"+t.IQN+"/"+p.String(), err)
+				} else if name == "" {
+					return fmt.Errorf("%w: portal/%s/%s is absent", ErrStaleScope, t.IQN, p)
+				}
 			}
+		}
+	}
+
+	found := map[string]bool{} // what is live, or added
+	for _, p := range objectPaths(add) {
+		found[m.fs.Path(p...)] = true
+	}
+	listed := map[string]bool{}
+	for _, p := range objectPaths(desired) {
+		dir := p[:len(p)-1]
+		if full := m.fs.Path(dir...); !listed[full] {
+			listed[full] = true
+			names, err := m.fs.ReadDir(dir...)
+			if err != nil && !os.IsNotExist(err) {
+				return errf(KindConfigfs, "apply-delta", full, err)
+			}
+			for _, n := range names {
+				found[filepath.Join(full, n)] = true
+			}
+		}
+		if full := m.fs.Path(p...); !found[full] {
+			return fmt.Errorf("%w: %s is absent", ErrStaleScope, full)
 		}
 	}
 	return nil
 }
 
-// applyRemovals removes rm's objects in reverse dependency order.
+// objectPaths lists the backstores, targets, LUNs, ACLs and mapped LUNs of cfg.
+func objectPaths(cfg Config) (paths [][]string) {
+	for _, b := range cfg.Backstores {
+		paths = append(paths, b.objPath())
+	}
+	for _, t := range cfg.Targets {
+		paths = append(paths, targetPath(t.IQN))
+		for _, g := range t.TPGs {
+			for _, l := range g.LUNs {
+				paths = append(paths, lunPath(t.IQN, g.Tag, l.Index))
+			}
+			for _, acl := range g.ACLs {
+				paths = append(paths, aclPath(t.IQN, g.Tag, acl.InitiatorIQN))
+				for _, ml := range acl.MappedLUNs {
+					paths = append(paths, mappedLunPath(t.IQN, g.Tag, acl.InitiatorIQN, ml.Index))
+				}
+			}
+		}
+	}
+	return paths
+}
+
+// applyRemovals removes rm's objects in reverse dependency order. closeWrites has
+// to come first.
 func (a *applyCtx) applyRemovals(rm RemoveSet) error {
 	for _, r := range rm.MappedLUNs {
 		if err := a.removeMappedLUN(r.IQN, r.Tag, r.Initiator, r.Index); err != nil {
@@ -490,26 +455,4 @@ func (a *applyCtx) applyRemovals(rm RemoveSet) error {
 		}
 	}
 	return nil
-}
-
-// VerifyAPTPL reports restored SCSI-3 PR registrations that did not bind, for
-// the given desired config. Sync does this itself; a caller reconciling
-// incrementally via ApplyDelta must call it explicitly, or the pr_unbound
-// signal goes stale — and a stale "all bound" answer is exactly the silent
-// fail-open the reporting exists to prevent.
-//
-// It is a read-only check and cheap relative to a reconcile (a small file
-// read, and one or two attribute reads per backstore -- the second only when
-// a saved reservation holder is still exported).
-//
-// IT ANSWERS NOTHING UNLESS SetAPTPLRecords HAS BEEN CALLED. With no saved-PR
-// provider installed there is nothing to verify restored registrations
-// against, so this returns nil -- which is shaped exactly like "all bound".
-// That is the same fail-open Report.APTPLUnbound documents for ApplyDelta, and
-// it applies here too: a consumer that wires up this library without a
-// provider gets a permanent silent reassurance from the one function whose job
-// is to withhold it. Install a provider, or do not treat nil as an answer.
-func (m *Manager) VerifyAPTPL(cfg Config) []string {
-	a := &applyCtx{fs: m.fs, aptplRecords: m.aptplRecords}
-	return a.verifyAPTPL(cfg)
 }

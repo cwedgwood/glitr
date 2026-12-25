@@ -5,14 +5,20 @@ import (
 	"context"
 	"encoding/json"
 	"errors"
+	"fmt"
+	"io"
 	"log/slog"
 	"net/http"
 	"net/http/httptest"
+	"os"
+	"path/filepath"
+	"slices"
 	"strings"
 	"testing"
 
 	"github.com/cwedgwood/glitr/applog"
 	"github.com/cwedgwood/glitr/lio"
+	"github.com/cwedgwood/glitr/lio/configfs"
 )
 
 // Tests for the operation, reconcile and health events.
@@ -293,9 +299,9 @@ func TestBackupPostureIsEdgeTriggered(t *testing.T) {
 
 	// A remembered failure, as a previous persist would have left it, then a
 	// persist that succeeds: the falling edge.
-	c.healthMu.Lock()
-	c.backupErr = errors.New("link /db.bak: no space left on device")
-	c.healthMu.Unlock()
+	c.publish(context.Background(), func(h *Health) { h.BackupErr = "link /db.bak: no space left on device" })
+	e.one(t, eventBackupFailed)
+	e.buf.Reset()
 	if err := c.persist(context.Background(), nil); err != nil {
 		t.Fatal(err)
 	}
@@ -313,7 +319,7 @@ func TestReconcileReportsBothEdges(t *testing.T) {
 	boom := errors.New("configfs is unreachable")
 
 	// Rise.
-	c.setReconcileErr(context.Background(), boom, "full", lio.Report{Changes: []string{"a", "b"}})
+	c.noteReconciled(context.Background(), "full", lio.Report{Changes: []string{"a", "b"}}, boom, nil, nil, nil)
 	m := e.one(t, eventReconcileFailed)
 	want(t, m, "level", "ERROR")
 	// ApplyDelta is fail-stop and not transactional, so how far it got is a
@@ -322,15 +328,77 @@ func TestReconcileReportsBothEdges(t *testing.T) {
 
 	// Still broken: no second record. A wedged kernel must not become a log
 	// flood, and the condition is already standing in /health.
-	c.setReconcileErr(context.Background(), boom, "full", lio.Report{})
+	c.noteReconciled(context.Background(), "full", lio.Report{}, boom, nil, nil, nil)
 	if got := e.find(t, eventReconcileFailed); len(got) != 1 {
 		t.Errorf("a repeated failure logged again (%d records); the edge is the event", len(got))
 	}
 
 	// Fall.
-	c.setReconcileOK(context.Background(), "full", lio.Report{}, nil, nil, nil, nil)
+	c.noteReconciled(context.Background(), "full", lio.Report{}, nil, nil, nil, nil)
 	if got := e.find(t, eventReconcileRecovered); len(got) != 1 {
 		t.Fatalf("want one recovery record, got %d\n%s", len(got), e.buf.String())
+	} else if msg := fmt.Sprint(got[0]["msg"]); strings.Contains(msg, "match") {
+		// A reconcile also succeeds while a volume is held back.
+		t.Errorf("recovery claims more than that the reconcile succeeded: %q", msg)
+	}
+}
+
+// TestChangesAppliedCountsOnlyChanges: a real Apply that sets one attribute,
+// skips one this kernel lacks, and has one declined.
+func TestChangesAppliedCountsOnlyChanges(t *testing.T) {
+	const iqn = "iqn.2026-01.example:t"
+	root := t.TempDir()
+	tpg := filepath.Join(root, "iscsi", iqn, "tpgt_1")
+	for _, d := range []string{"attrib", "np", "lun", "acls", "param"} {
+		if err := os.MkdirAll(filepath.Join(tpg, d), 0o755); err != nil {
+			t.Fatal(err)
+		}
+	}
+	for _, f := range []string{"enable", "attrib/authentication"} {
+		if err := os.WriteFile(filepath.Join(tpg, f), []byte("0\n"), 0o644); err != nil {
+			t.Fatal(err)
+		}
+	}
+	// Writes are accepted and discarded, as some TPG setters do.
+	if err := os.Symlink("/dev/null", filepath.Join(tpg, "attrib", "cache_dynamic_acls")); err != nil {
+		t.Fatal(err)
+	}
+	rep, err := lio.New(configfs.New(root)).Apply(lio.Config{Targets: []lio.Target{{IQN: iqn,
+		TPGs: []lio.TPG{{Tag: 1, Attributes: map[string]string{
+			"authentication": "1", "cache_dynamic_acls": "0", "login_keys_workaround": "1",
+		}}}}}})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(rep.Drift) != 2 {
+		t.Fatalf("want two attributes not applied, got %q", rep.Drift)
+	}
+	c, e := eventCoordinator(t)
+	c.logReplayApplied(context.Background(), rep)
+	got := e.find(t, eventReconcileApplied)
+	if len(got) != 1 || got[0]["changes_applied"] != 1.0 || got[0]["held"] != 0.0 {
+		t.Errorf("logged %v, want 1 change of %q", got, rep.Changes)
+	}
+}
+
+// The kernel lacks a volume that is held, so it doesn't match the database.
+func TestReplayAppliedCountsWhatIsHeld(t *testing.T) {
+	r := newHoldRig(t)
+	for holder, held := range map[string]float64{rigHolder: 0, "": 1} {
+		r.boot(holder)
+		want(t, r.e.one(t, eventReconcileApplied), "held", held)
+	}
+}
+
+// TestAnUnknownReservationIsNotLoggedAsAbsent: pr_unbound also reports
+// reservations whose state could not be read.
+func TestAnUnknownReservationIsNotLoggedAsAbsent(t *testing.T) {
+	c, e := eventCoordinator(t)
+	c.publish(context.Background(), func(h *Health) {
+		h.PRUnbound, h.PRStranded = []string{"vol-1: whether it is in effect is UNKNOWN"}, nil
+	})
+	if msg, _ := e.one(t, eventPRUnbound)["msg"].(string); !strings.Contains(msg, "not confirmed") {
+		t.Errorf("msg = %q claims more than was established", msg)
 	}
 }
 
@@ -341,10 +409,10 @@ func TestReconcileReportsBothEdges(t *testing.T) {
 func TestReconcileFailureCarriesTheKernelErrorAsFields(t *testing.T) {
 	c, e := eventCoordinator(t)
 
-	c.setReconcileErr(context.Background(), &lio.Error{
+	c.noteReconciled(context.Background(), "full", lio.Report{}, &lio.Error{
 		Kind: lio.KindKernelRejected, Op: "apply", Obj: "backstore/fileio/vol-1",
 		Err: errors.New("device busy"),
-	}, "full", lio.Report{})
+	}, nil, nil, nil)
 
 	m := e.one(t, eventReconcileFailed)
 	want(t, m, "error_kind", lio.KindKernelRejected.String())
@@ -352,16 +420,75 @@ func TestReconcileFailureCarriesTheKernelErrorAsFields(t *testing.T) {
 	want(t, m, "error_object", "backstore/fileio/vol-1")
 }
 
+// healthProbe records what /health says when each event is logged.
+type healthProbe struct {
+	slog.Handler
+	c    *Coordinator
+	seen map[string][]Health
+}
+
+func (h healthProbe) Handle(_ context.Context, r slog.Record) error {
+	r.Attrs(func(a slog.Attr) bool {
+		if a.Key == applog.FieldEvent {
+			h.seen[a.Value.String()] = append(h.seen[a.Value.String()], h.c.HealthSnapshot())
+		}
+		return true
+	})
+	return nil
+}
+
+// TestABlockedLogWriterCannotHoldBackHealth: a log writer can block for good, so
+// whatever is logged is on /health already.
+func TestABlockedLogWriterCannotHoldBackHealth(t *testing.T) {
+	c := bareCoordinator(t)
+	seen := map[string][]Health{}
+	c.log = slog.New(healthProbe{slog.NewTextHandler(io.Discard, nil), c, seen})
+	c.started = true
+	ctx := context.Background()
+
+	c.noteReconciled(ctx, "full", lio.Report{}, nil, []string{"u1"}, []string{"s1"}, []lio.AttrDrift{{}})
+	c.publish(ctx, func(h *Health) { h.PRUnbound, h.PRStranded = []string{"u2"}, []string{"s2"} })
+	c.publish(ctx, func(h *Health) { h.BackupErr = "no space left on device" })
+	if err := c.persist(ctx, nil); err != nil {
+		t.Fatal(err)
+	}
+	c.noteReconciled(ctx, "full", lio.Report{}, errors.New("no"), nil, nil, nil)
+
+	for event, shows := range map[string][]func(Health) bool{
+		eventPRUnbound: {func(h Health) bool { return slices.Equal(h.PRUnbound, []string{"u1"}) },
+			func(h Health) bool { return slices.Equal(h.PRUnbound, []string{"u2"}) }},
+		eventPRStranded: {func(h Health) bool { return slices.Equal(h.PRStranded, []string{"s1"}) },
+			func(h Health) bool { return slices.Equal(h.PRStranded, []string{"s2"}) }},
+		eventAttributeDrift:  {func(h Health) bool { return len(h.Drift) == 1 }},
+		eventBackupFailed:    {func(h Health) bool { return h.BackupErr != "" }},
+		eventBackupRecovered: {func(h Health) bool { return h.BackupErr == "" }},
+		eventReconcileFailed: {func(h Health) bool { return h.Degraded }},
+	} {
+		if len(seen[event]) != len(shows) {
+			t.Errorf("%s logged %d times, want %d", event, len(seen[event]), len(shows))
+			continue
+		}
+		for i, ok := range shows {
+			if !ok(seen[event][i]) {
+				t.Errorf("/health was %+v when %s was logged", seen[event][i], event)
+			}
+		}
+	}
+}
+
 // TestHealthTransitionsReportBothDirections, and name what changed.
 func TestHealthTransitionsReportBothDirections(t *testing.T) {
 	c, e := eventCoordinator(t)
 
-	// Establish a baseline; the first observation is not a transition.
-	c.noteHealth(context.Background())
+	// What it starts with is not a transition.
+	c.started = false
+	c.publish(context.Background(), func(h *Health) { h.PRUnbound = []string{"vol-0: not in effect"} })
+	c.publish(context.Background(), func(h *Health) { h.PRUnbound = nil })
 	e.none(t, eventHealthChanged)
+	c.started = true
 
 	// A fencing warning arrives.
-	c.publishReconcile(context.Background(), nil, []string{"vol-1: not in effect"}, nil, nil, nil)
+	c.noteReconciled(context.Background(), "full", lio.Report{}, nil, []string{"vol-1: not in effect"}, nil, nil)
 	m := e.one(t, eventHealthChanged)
 	want(t, m, "from", healthOK)
 	want(t, m, "to", healthWarning)
@@ -372,7 +499,7 @@ func TestHealthTransitionsReportBothDirections(t *testing.T) {
 	}
 
 	// And clears.
-	c.publishReconcile(context.Background(), nil, nil, nil, nil, nil)
+	c.noteReconciled(context.Background(), "full", lio.Report{}, nil, nil, nil, nil)
 	got := e.find(t, eventHealthChanged)
 	if len(got) != 2 {
 		t.Fatalf("want two transitions, got %d\n%s", len(got), e.buf.String())
@@ -391,12 +518,10 @@ func TestHealthTransitionsReportBothDirections(t *testing.T) {
 // the only way to notice one is to be polling when it happens.
 func TestAConditionThatDoesNotChangeTheVerdictStillReportsItsEdges(t *testing.T) {
 	c, e := eventCoordinator(t)
-	c.noteHealth(context.Background())
+	c.publish(context.Background(), nil)
 
-	c.healthMu.Lock()
-	c.backupErr = errors.New("no space left on device")
-	c.healthMu.Unlock()
-	c.noteHealth(context.Background())
+	c.publish(context.Background(), func(h *Health) { h.BackupErr = "no space left on device" })
+	c.publish(context.Background(), nil)
 
 	m := e.one(t, eventHealthChanged)
 	want(t, m, "from", healthOK)
@@ -407,12 +532,45 @@ func TestAConditionThatDoesNotChangeTheVerdictStillReportsItsEdges(t *testing.T)
 	}
 }
 
+// TestAChangeOutsideAReconcileReportsItsHealthEdge: a create persists without
+// reconciling, and new portals settle the ignored flag after reconciling.
+func TestAChangeOutsideAReconcileReportsItsHealthEdge(t *testing.T) {
+	c := portalTree(t, p("10.0.0.1", 3260))
+	e := newEvents(t)
+	c.log = e.log
+	ctx := context.Background()
+	c.started = true
+	c.publish(ctx, func(h *Health) {
+		h.BackupErr, h.PortalFlagIgnored = "no space left on device", "the -portals flag was ignored"
+	})
+	e.buf.Reset()
+
+	if _, _, err := c.Create(ctx, KindVolume, CreateRequest{Name: "v", Size: MinVolumeSize}); err != nil {
+		t.Fatal(err)
+	}
+	// Checked now: the next reconcile would report this one too.
+	if got := len(e.find(t, eventHealthChanged)); got != 1 {
+		t.Errorf("got %d health events after the create, want 1", got)
+	}
+	if _, err := c.SetPortals(ctx, []lio.Portal{p("10.0.0.1", 3260)}); err != nil {
+		t.Fatal(err)
+	}
+	var got []string
+	for _, m := range e.find(t, eventHealthChanged) {
+		got = append(got, fmt.Sprint(m["fields_added"], m["fields_cleared"]))
+	}
+	want := []string{"<nil> [db_backup_failing]", "<nil> [portal_flag_ignored]"}
+	if !slices.Equal(got, want) {
+		t.Errorf("health edges = %q, want %q", got, want)
+	}
+}
+
 // TestAnUnchangedHealthSaysNothing. Edge-triggered means edge-triggered: this
 // is called from every publish path, several of which run per reconcile.
 func TestAnUnchangedHealthSaysNothing(t *testing.T) {
 	c, e := eventCoordinator(t)
 	for range 5 {
-		c.noteHealth(context.Background())
+		c.publish(context.Background(), nil)
 	}
 	e.none(t, eventHealthChanged)
 }
@@ -433,11 +591,11 @@ func TestHealthStatusMatchesWhatHealthServes(t *testing.T) {
 		{"degraded wins", Health{Degraded: true, PRUnbound: []string{"x"}}, healthDegraded},
 		{"unbound warns", Health{PRUnbound: []string{"x"}}, healthWarning},
 		{"stranded warns", Health{PRStranded: []string{"x"}}, healthWarning},
+		{"held warns", Health{PRHeld: []string{"x"}}, healthWarning},
 		{"withheld warns", Health{Withheld: []string{"x"}}, healthWarning},
 		{"clearing warns", Health{ClearInProgress: "vol-1"}, healthWarning},
 		// Deliberately NOT a warning: it says the appliance cannot answer the
 		// strand question, which is normal under multipath.
-		{"undecided does not warn", Health{PRStrandUndecided: []string{"x"}}, healthOK},
 		{"drift does not warn", Health{Drift: []string{"x"}}, healthOK},
 		{"backup failure does not warn", Health{BackupErr: "no space"}, healthOK},
 	} {
@@ -482,7 +640,7 @@ func TestPartialIsWhatADurableChangeWithAFailureReports(t *testing.T) {
 			c, e := eventCoordinator(t)
 			ev := c.beginOp(context.Background(), "volume.create")
 			ev.noteCommit(tc.persisted, tc.proven)
-			ev.noteReconcile(tc.reconcile)
+			ev.reconcile = tc.reconcile
 			ev.finish(tc.err)
 
 			m := e.one(t, "volume.create")
@@ -514,11 +672,8 @@ func TestNotDurableIsItsOwnEventBesideThePartialOutcome(t *testing.T) {
 
 // TestAFenceReleaseIsAttributableToItsRequest.
 //
-// It is emitted BEFORE the commit -- the reservation it reports exists only
-// while the ACLs do -- so it cannot be a field on the operation event alone.
-// What it can be is joinable, which is what it was not: two operators
-// detaching two hosts produced two bare warnings and no way to tell which was
-// whose.
+// Two operators detaching two hosts produce two of these, and the request id
+// is what tells them apart.
 func TestAFenceReleaseIsAttributableToItsRequest(t *testing.T) {
 	c, e := eventCoordinator(t)
 	ctx := applog.WithRequestID(context.Background(), "req-7")

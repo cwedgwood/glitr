@@ -142,7 +142,7 @@ func (n *Node) summary(sh *Shell) string {
 			if b.Type == n.btype && b.Name == n.name {
 				s := b.Dev
 				if b.WWN != "" {
-					s += " wwid=" + b.WWN
+					s += " serial=" + b.WWN
 				}
 				return "[" + s + "]"
 			}
@@ -218,13 +218,28 @@ func tpgOf(cfg lio.Config, iqn string, tag int) []lio.TPG {
 // holds -- and so nobody has to decide about brackets twice.
 func portalLabel(p lio.Portal) string { return p.String() }
 
-// parsePortalLabel fills in the standard port when the operator typed only an
-// address. lio.ParsePortal reports the absence as Port 0 so callers can apply
-// their own default; lish has no other default to apply.
-func parsePortalLabel(s string) (lio.Portal, bool) {
-	p, ok := lio.ParsePortal(s)
-	if ok && p.Port == 0 {
+// parsePortal reads a portal typed as an address with an optional port, either
+// attached to it or as a second argument but not two different ones.
+func parsePortal(args []string) (lio.Portal, error) {
+	if len(args) < 1 || len(args) > 2 {
+		return lio.Portal{}, fmt.Errorf("want <ip> [port], got %q", args)
+	}
+	p, ok := lio.ParsePortal(args[0])
+	if !ok {
+		return lio.Portal{}, fmt.Errorf("bad portal address %q", args[0])
+	}
+	if len(args) == 2 {
+		port, err := parsePort(args[1])
+		if err != nil {
+			return lio.Portal{}, err
+		}
+		if p.Port != 0 && p.Port != port {
+			return lio.Portal{}, fmt.Errorf("%s and port %d disagree", p, port)
+		}
+		p.Port = port
+	}
+	if p.Port == 0 {
 		p.Port = lio.DefaultPortalPort
 	}
-	return p, ok
+	return p, nil
 }

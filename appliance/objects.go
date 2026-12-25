@@ -3,36 +3,25 @@ package appliance
 import (
 	"context"
 	"errors"
+	"fmt"
+	"io/fs"
 	"net/http"
+	"slices"
 	"time"
 
+	"github.com/cwedgwood/glitr/applog"
+	"github.com/cwedgwood/glitr/lio"
 	"github.com/cwedgwood/glitr/storage"
 )
 
-// Object operations.
+// The block sizes the appliance will present to an initiator. The kernel also
+// accepts 1024 and 2048 (linux v6.6
+// drivers/target/target_core_configfs.c:1125-1129); they are not offered,
+// because they are not tested here and an object can't change its block size
+// once exported.
 //
-// Everything here is name-first. A caller names what it wants; the appliance
-// mints the UUID, allocates the bytes, and commits both in one record. Repeating
-// a create with a name that already exists returns what is there, so a caller
-// that cannot tell whether its request landed can simply ask again -- which is
-// the single most important thing an external controller needs and the reason
-// this layer exists at all.
-
-// Block sizes the appliance will present to an initiator. These live here, not
-// in storage: a backing file has no block size, only a length. The number
-// matters to what the initiator sees and to what LIO is told.
-//
-// Deliberately narrower than the kernel's set, which is 512, 1024, 2048 and
-// 4096 (linux v6.6 drivers/target/target_core_configfs.c:1125-1129). The two
-// in between exist but nothing makes them, and offering a choice we do not
-// test is offering a way to get stuck: block_size is fixed once an object is
-// exported.
-//
-// MaxBlockSize is 4096 and so is the storage layer's size granularity. They
-// are unrelated numbers that happen to agree: one is what the initiator is
-// told a sector is, the other is what the filesystem underneath can share.
-// A block-backed store could report 512 granularity while we still present
-// 4096 here. Do not merge them.
+// MaxBlockSize only happens to equal the storage layer's size granularity: one
+// is what the initiator is told, the other what the filesystem can share.
 const (
 	DefaultBlockSize = 512
 	MaxBlockSize     = 4096
@@ -41,28 +30,21 @@ const (
 // ValidBlockSize reports whether n is a block size the appliance will present.
 func ValidBlockSize(n int) bool { return n == DefaultBlockSize || n == MaxBlockSize }
 
-// MinVolumeSize is the smallest object the appliance will create.
-//
-// Policy, not a limit of the kernel or of storage: an object smaller than this
-// costs the same records, LUN and reconcile work as a useful one. 1MiB is a
-// whole number of every granularity a backing store could plausibly report
-// (it is 256 * 4096 and 2048 * 512), so the floor never lands off-boundary.
+// MinVolumeSize is the smallest object the appliance will create. It is policy:
+// a smaller one costs the same records, LUN and reconcile work as a useful one.
+// It is a whole number of any granularity a store is likely to report.
 const MinVolumeSize = 1 << 20
 
-// checkSize applies both size rules: at least [MinVolumeSize], and a whole
-// number of the backing store's granularity.
-//
-// A method, not a function, because the second rule is the store's to state
-// rather than ours -- see [github.com/cwedgwood/glitr/storage.Store.SizeGranularity].
+// checkSize requires at least [MinVolumeSize] and a whole number of the store's
+// granularity.
 func (c *Coordinator) checkSize(size int64) error {
 	if size < MinVolumeSize {
 		return statusErrCode(http.StatusBadRequest, CodeInvalidInput,
 			"size %d is below the %d-byte minimum", size, MinVolumeSize)
 	}
 	if err := storage.CheckGranularity(size, c.store.SizeGranularity()); err != nil {
-		// The kernel derives the last LBA as (size - block_size)/block_size,
-		// so a size that is not a whole number of blocks silently loses its
-		// tail: the caller asks for N bytes and the initiator sees fewer.
+		// The kernel serves whole blocks only, so the tail of any other size
+		// would be missing without a word.
 		return statusErrCode(http.StatusBadRequest, CodeInvalidInput, "%s", err)
 	}
 	return nil
@@ -71,53 +53,44 @@ func (c *Coordinator) checkSize(size int64) error {
 // CreateRequest is a request to create a volume or a snapshot.
 type CreateRequest struct {
 	Name string
-	// Size in bytes. Ignored when Source is set and Size is zero, in which
-	// case the source's size is inherited.
+	// Size in bytes. Zero with a Source means the source's size.
 	Size int64
 	// BlockSize is fixed for the life of the object. Zero means the default.
-	// Ignored when Source is set: a copy shares the source's geometry, because
-	// the filesystem inside it was written for that geometry and would be
-	// misread at another.
+	// Ignored with a Source: the filesystem in a copy was written for the
+	// source's block size and can't be read at another.
 	BlockSize int
 	// Source is the object to copy, by name or uuid, within SourceKind.
 	Source     string
 	SourceKind Kind
 }
 
-// Create makes a volume or a snapshot.
+// Create makes a volume or a snapshot, a snapshot being a copy of its source.
 //
-// One function for both because they differ in exactly two ways: which
-// namespace the name is taken from, and whether the result is presented as a
-// snapshot. The bytes are the same operation either way.
-//
-// created reports whether this call is what made the object. False means the
-// name was already taken by something matching the request, which is a success
-// -- it is what makes a create safe to replay -- but it is not the same event,
-// and a caller reconciling against its own records needs to tell them apart.
-// The shape is [sync.Map.LoadOrStore]'s, for the same reason.
-//
-// The returned object is authoritative when created is false: its capacity is
-// whatever the object actually is now, which need not be the size requested,
-// because an object can be resized after it is made. Compare there if that
-// matters to you -- see [Coordinator.matchExisting] for why the appliance will
-// not compare it for you.
+// Repeating a create is safe: a name already taken by an object that matches
+// the request returns that object, with created false. Its capacity is what it
+// is now, which need not be the size requested, because it may have been
+// resized since. See [Coordinator.matchExisting].
 func (c *Coordinator) Create(ctx context.Context, kind Kind, req CreateRequest) (o Object, created bool, err error) {
 	ev := c.beginOp(ctx, objectEvent(kind, "create"), "resource_name", req.Name)
 	if req.Source != "" {
-		// Named explicitly rather than reusing "resource_name": an event with
-		// two objects in it must say which is which, or a consumer has to
-		// know the verb to read the record.
 		ev.set("source_name", req.Source, "source_kind", string(req.SourceKind))
 	}
 	defer func() { ev.set("created", created).finish(err) }()
 
+	// The next start refuses a record of any other kind.
+	if kind != KindVolume && kind != KindSnapshot {
+		return Object{}, false, statusErrCode(http.StatusBadRequest, CodeInvalidInput,
+			"unknown kind %q", kind)
+	}
 	if err := checkName(req.Name); err != nil {
 		return Object{}, false, err
 	}
-	if req.BlockSize == 0 {
+	switch {
+	case req.Source != "":
+		req.BlockSize = 0
+	case req.BlockSize == 0:
 		req.BlockSize = DefaultBlockSize
-	}
-	if !ValidBlockSize(req.BlockSize) {
+	case !ValidBlockSize(req.BlockSize):
 		return Object{}, false, statusErrCode(http.StatusBadRequest, CodeInvalidInput,
 			"block_size must be %d or %d", DefaultBlockSize, MaxBlockSize)
 	}
@@ -125,29 +98,30 @@ func (c *Coordinator) Create(ctx context.Context, kind Kind, req CreateRequest) 
 	c.mu.Lock()
 	defer c.mu.Unlock()
 
-	// Held across the duplicate check, the allocation and the commit, so two
-	// callers racing one name cannot both get past the check.
+	// Held from the duplicate check to the commit, so two callers can't both
+	// take one name.
 	if existing := c.objectByName(kind, req.Name); existing != nil {
 		o, err := c.matchExisting(existing, req)
 		if err == nil {
-			// An adoption, not a creation. The event says so through
-			// created=false, which is the same distinction the 200-vs-201
-			// status carries and the one a replaying controller needs.
+			err = c.confirmRecorded(ctx)
+		}
+		if err == nil {
 			ev.set("resource_id", o.UUID, "wwn", o.WWN, "size_bytes", o.Capacity,
 				"block_size", o.BlockSize)
 		}
 		return o, false, err
 	}
+	if err := checkNewName(req.Name); err != nil {
+		return Object{}, false, err
+	}
 
 	var source *Object
 	if req.Source != "" {
-		source = c.resolveObject(req.SourceKind, req.Source)
-		if source == nil {
-			return Object{}, false, notFound(string(req.SourceKind), req.Source)
+		if source, err = c.resolveObject(req.SourceKind, req.Source); err != nil {
+			return Object{}, false, err
 		}
-		if source.State != stateReady {
-			return Object{}, false, statusErrCode(http.StatusConflict, CodeUnsupportedState,
-				"%s %q is %s", source.Kind, source.Name, source.State)
+		if err := c.checkReady(ctx, source); err != nil {
+			return Object{}, false, err
 		}
 		// A copy inherits geometry and, unless grown, size.
 		req.BlockSize = source.BlockSize
@@ -165,15 +139,11 @@ func (c *Coordinator) Create(ctx context.Context, kind Kind, req CreateRequest) 
 		return Object{}, false, err
 	}
 
-	uuid, wwn, err := newIdentity()
-	if err != nil {
-		return Object{}, false, err
-	}
+	uuid, wwn := newIdentity()
 
-	// Bytes first, record second. A crash between them leaks a directory that
-	// startup quarantines with its data intact; the other order would put an
-	// object in the db that has no bytes, which every later operation would
-	// then trip over.
+	// Bytes first, record second. A crash between them leaves a directory that
+	// startup sets aside; the other order would leave a record of an object
+	// that has no bytes.
 	if source != nil {
 		if err := c.store.Clone(source.UUID, uuid); err != nil {
 			return Object{}, false, err
@@ -199,11 +169,7 @@ func (c *Coordinator) Create(ctx context.Context, kind Kind, req CreateRequest) 
 	}
 	ev.set("resource_id", obj.UUID, "wwn", obj.WWN, "size_bytes", obj.Capacity,
 		"block_size", obj.BlockSize)
-	// No reconcile: a new object is unexported, and desiredLIO only emits a
-	// backstore for objects with a connection. Routing this through commit()
-	// would make creating an object acquire reconcile latency and share a
-	// failure domain with every export on the appliance, for a mutation that
-	// touches no kernel state.
+	// No reconcile: an object with no connection is not in the kernel.
 	if err := c.persistOnly(ctx, ev, func() error {
 		c.st.Objects = append(c.st.Objects, obj)
 		return nil
@@ -217,62 +183,46 @@ func (c *Coordinator) Create(ctx context.Context, kind Kind, req CreateRequest) 
 	return *obj, true, nil
 }
 
-// dropBytes reports whether a failed record write leaves the bytes orphaned.
-//
-// It does, except for one case. errPersistedNotDurable means persist renamed
-// the db into place and only THEN failed to fsync the directory: the record is
-// on disk and persistOnly keeps memory in step with it, so deleting the bytes
-// would leave a record naming an object that no longer exists -- worse than
-// the leak the cleanup avoids, and unrecoverable rather than merely untidy.
-// Every other failure rolled the record back, so the bytes are all that is
-// left and nothing else knows the identifier yet.
+// dropBytes reports whether a failed save left the new bytes without a record.
+// After errPersistedNotDurable the record is on disk and in memory, and
+// deleting the bytes would leave it naming an object that does not exist.
 func dropBytes(err error) bool { return !errors.Is(err, errPersistedNotDurable) }
 
-// matchExisting implements the repeat-create rule.
+// matchExisting returns the existing object if the request describes it, and a
+// conflict if it describes something else.
 //
-// Returns the existing object when the request describes it, and a conflict
-// when it describes something else -- because handing back an object that is
-// not what was asked for is worse than refusing.
-//
-// Capacity is deliberately NOT compared: an object can be resized after it is
-// made, so a size difference is not evidence of a different object, and
-// refusing on it would wedge a caller that grew something and then replayed
-// its create. The source is compared for the opposite reason -- provenance is
-// fixed at creation -- but by UUID first, so that a source which has since
-// been deleted does not wedge the replay in the same way. Caller must hold
-// c.mu.
+// Capacity is not compared: a caller that grew an object and then repeated its
+// create would be refused. The source is compared, since it never changes, and
+// may be given as the recorded UUID, so that a source since deleted does not
+// break the repeat. Caller must hold c.mu.
 func (c *Coordinator) matchExisting(existing *Object, req CreateRequest) (Object, error) {
 	if req.BlockSize != 0 && existing.BlockSize != req.BlockSize {
 		return Object{}, statusErrCode(http.StatusConflict, CodeConfigurationMismatch,
 			"%s %q already exists with block_size %d, not %d",
 			existing.Kind, existing.Name, existing.BlockSize, req.BlockSize)
 	}
-	if req.Source != "" && req.Source != existing.Source {
-		// The UUID is compared FIRST, and on its own. It is what the record
-		// stores, so a caller that holds it needs nothing resolved -- which
-		// matters because the source may have been DELETED. Deleting the
-		// thing a snapshot came from is allowed (the snapshot's bytes are its
-		// own; see validateLoaded), and resolving unconditionally made the
-		// replay fail from then on: a create that is safe to retry stopped
-		// being safe, permanently, the moment its source went away. Absent
-		// was being read as different.
-		src := c.resolveObject(req.SourceKind, req.Source)
+	if req.Source == "" && existing.Source != "" {
+		return Object{}, statusErrCode(http.StatusConflict, CodeConfigurationMismatch,
+			"%s %q already exists and was made from %s, but the request names no source",
+			existing.Kind, existing.Name, existing.Source)
+	}
+	if req.Source != "" {
+		src, err := c.resolveObject(req.SourceKind, req.Source)
 		switch {
-		case src == nil:
-			// A NAME that resolves to nothing cannot be matched, and must not
-			// be assumed to be the source. Names are reusable: the source was
-			// deleted and something else may hold that name now, or may later,
-			// so "it was probably this" would be a claim the appliance cannot
-			// support. Say what is recorded and let the caller decide.
+		case isNotFound(err) && req.Source == existing.Source && c.object(req.Source) == nil:
+			// The recorded UUID, of a source since deleted. A source that does
+			// exist is not of the requested kind.
+		case isNotFound(err):
+			// A name can be reused, so one that resolves to nothing now does
+			// not say what the source was.
 			return Object{}, statusErrCode(http.StatusConflict, CodeConfigurationMismatch,
-				"%s %q already exists and was made from %s, which no longer exists; "+
-					"%q resolves to nothing now, so it cannot be matched -- repeat the "+
-					"create with that uuid as the source, or use a different name",
-				existing.Kind, existing.Name, existing.Source, req.Source)
+				"%s %q already exists and was made from %s; no %s answers to %q now, "+
+					"so it cannot be matched -- repeat the create with that uuid and its "+
+					"kind as the source, or use a different name",
+				existing.Kind, existing.Name, existing.Source, req.SourceKind, req.Source)
+		case err != nil:
+			return Object{}, err
 		case existing.Source != src.UUID:
-			// Resolves, but to something else. A reused name lands here, and
-			// refusing is right: the object wearing that name today is not
-			// what this was made from.
 			return Object{}, statusErrCode(http.StatusConflict, CodeConfigurationMismatch,
 				"%s %q already exists and was not made from %q",
 				existing.Kind, existing.Name, req.Source)
@@ -281,12 +231,12 @@ func (c *Coordinator) matchExisting(existing *Object, req CreateRequest) (Object
 	return *existing, nil
 }
 
-// Object states. Ready is the only one an object is created in; Missing is
-// what a record wears when its backing file is gone, which is a report rather
-// than a lifecycle step.
+// Object states. The last two are what was found wrong with the backing file:
+// it is gone, or shorter than the record says.
 const (
-	stateReady   = "ready"
-	stateMissing = "missing"
+	stateReady     = "ready"
+	stateMissing   = "missing"
+	stateTruncated = "truncated"
 )
 
 // List returns every object of a kind.
@@ -303,21 +253,18 @@ func (c *Coordinator) List(kind Kind) []Object {
 }
 
 // Get returns one object by name, or by uuid.
-func (c *Coordinator) Get(kind Kind, ref string) (Object, bool) {
+func (c *Coordinator) Get(kind Kind, ref string) (Object, error) {
 	c.mu.Lock()
 	defer c.mu.Unlock()
-	o := c.resolveObject(kind, ref)
-	if o == nil {
-		return Object{}, false
+	o, err := c.resolveObject(kind, ref)
+	if err != nil {
+		return Object{}, err
 	}
-	return *o, true
+	return *o, nil
 }
 
-// Rename changes an object's name.
-//
-// Safe while the object is exported and mounted: an initiator identifies the
-// device by its WWN, which is derived from the UUID and does not move. Nothing
-// keys off the name, which is what separates a name from an identifier.
+// Rename changes an object's name. It is safe while the object is in use: an
+// initiator identifies the device by its WWN, which does not change.
 func (c *Coordinator) Rename(ctx context.Context, kind Kind, ref, newName string) (obj Object, err error) {
 	ev := c.beginOp(ctx, objectEvent(kind, "rename"), "new_name", newName, "ref", ref)
 	defer func() { ev.finish(err) }()
@@ -328,29 +275,30 @@ func (c *Coordinator) Rename(ctx context.Context, kind Kind, ref, newName string
 	c.mu.Lock()
 	defer c.mu.Unlock()
 
-	o := c.resolveObject(kind, ref)
-	if o == nil {
-		return Object{}, notFound(string(kind), ref)
+	o, err := c.resolveObject(kind, ref)
+	if err != nil {
+		return Object{}, err
 	}
 	ev.set("resource_id", o.UUID, "old_name", o.Name)
 	if o.Name == newName {
+		if err := c.confirmRecorded(ctx); err != nil {
+			return Object{}, err
+		}
 		return *o, nil
 	}
-	if other := c.objectByName(kind, newName); other != nil {
+	if c.objectByName(kind, newName) != nil {
 		return Object{}, nameTaken(string(kind), newName)
 	}
-	old := o.Name
+	if err := checkNewName(newName); err != nil {
+		return Object{}, err
+	}
 	if err := c.persistOnly(ctx, ev, func() error {
-		// Re-resolve: persistOnly snapshots and restores state on failure, so
-		// the pointer above may not be the record that ends up committed.
-		if t := c.objectByName(kind, old); t != nil {
-			t.Name = newName
-		}
+		o.Name = newName
 		return nil
 	}); err != nil {
 		return Object{}, err
 	}
-	return *c.objectByName(kind, newName), nil
+	return *o, nil
 }
 
 // Delete removes an object and its bytes. Refused while it is connected.
@@ -361,51 +309,44 @@ func (c *Coordinator) Delete(ctx context.Context, kind Kind, ref string) (err er
 	c.mu.Lock()
 	defer c.mu.Unlock()
 
-	o := c.resolveObject(kind, ref)
-	if o == nil {
-		return notFound(string(kind), ref)
+	o, err := c.resolveObject(kind, ref)
+	if err != nil {
+		return err
 	}
 	ev.set("resource_name", o.Name, "resource_id", o.UUID, "wwn", o.WWN)
 	if len(c.connectionsOf(o.UUID)) > 0 {
 		return statusErrCode(http.StatusConflict, CodeResourceConnected,
 			"%s %q is connected; disconnect it first", o.Kind, o.Name)
 	}
-	// The db says this is unconnected -- but if a previous reconcile failed,
-	// the kernel may still hold a live LUN with an open fd on the backing
-	// file. Converge first; never unlink storage the kernel is serving.
-	if err := c.healIfDegraded(ctx); err != nil {
+	// After a failed reconcile the kernel may still serve an object that is
+	// recorded as unconnected. Never unlink storage it has open.
+	if err := c.healIfDegraded(ctx, ev); err != nil {
 		return err
 	}
 	uuid, wwn := o.UUID, o.WWN
 
-	// Record first, bytes second. A crash between them leaves bytes with no
-	// record, which startup quarantines with the data intact. The other order
-	// would leave a record pointing at nothing, which every later operation
-	// would trip over and which no operator could clean up safely.
+	// Record first, bytes second. A crash between them leaves bytes without a
+	// record, which startup sets aside; the other order would leave a record of
+	// an object that has no bytes.
 	if err := c.persistOnly(ctx, ev, func() error {
-		c.st.Objects = deleteObject(c.st.Objects, uuid)
+		c.st.Objects = slices.DeleteFunc(c.st.Objects, func(o *Object) bool { return o.UUID == uuid })
 		delete(c.st.Exports, uuid)
+		delete(c.st.Detached, uuid)
 		return nil
 	}); err != nil {
 		return err
 	}
-	c.discardSavedPR(wwn)
-	// A deleted object cannot still be withheld. Leaving the hold would keep
-	// /health reporting a standing condition for something that no longer
-	// exists, and would leave a UUID in the set that desiredLIO excludes
-	// forever.
-	c.releaseHold(uuid)
-	return c.store.Delete(uuid)
-}
-
-func deleteObject(objs []*Object, uuid string) []*Object {
-	kept := objs[:0]
-	for _, o := range objs {
-		if o.UUID != uuid {
-			kept = append(kept, o)
-		}
+	// The object is gone, so a record left behind is never loaded: its WWN does
+	// not come back. OrphanPRState lists it.
+	if _, err := c.discardSavedPR(wwn); err != nil {
+		applog.Warn(ctx, c.logger(), eventPRDiscardFailed,
+			"could not remove saved SCSI-3 PR state (harmless leftover; `applianced inspect` will list it)",
+			"path", lio.APTPLPath(c.cfg.DBRoot, wwn), "error", err.Error())
 	}
-	return kept
+	c.endHold(ctx, uuid, "deleted")
+	delete(c.holds, uuid)
+	c.publish(ctx, nil)
+	return c.store.Delete(uuid)
 }
 
 // Resize grows an object. Reports whether initiators must rescan to see it.
@@ -416,13 +357,20 @@ func (c *Coordinator) Resize(ctx context.Context, kind Kind, ref string, newSize
 	c.mu.Lock()
 	defer c.mu.Unlock()
 
-	o := c.resolveObject(kind, ref)
-	if o == nil {
-		return false, notFound(string(kind), ref)
+	o, err := c.resolveObject(kind, ref)
+	if err != nil {
+		return false, err
 	}
 	ev.set("resource_name", o.Name, "resource_id", o.UUID, "wwn", o.WWN,
 		"previous_size_bytes", o.Capacity)
+	// Growing a truncated file would hide that it had lost data.
+	if err := c.checkReady(ctx, o); err != nil {
+		return false, err
+	}
 	if newSize == o.Capacity {
+		if err := c.settle(ctx, ev); err != nil {
+			return false, err
+		}
 		return len(c.connectionsOf(o.UUID)) > 0, nil
 	}
 	if newSize < o.Capacity {
@@ -434,28 +382,130 @@ func (c *Coordinator) Resize(ctx context.Context, kind Kind, ref string, newSize
 	if err := c.checkSize(newSize); err != nil {
 		return false, err
 	}
-	if err := c.healIfDegraded(ctx); err != nil {
-		return false, err
-	}
-	if err := c.store.Resize(o.UUID, newSize); err != nil {
+	if err := c.healIfDegraded(ctx, ev); err != nil {
 		return false, err
 	}
 	uuid := o.UUID
+	was, err := c.store.Size(uuid)
+	if err != nil {
+		return false, err
+	}
+	err = c.store.Resize(uuid, newSize)
+	// The file can be longer even if this or the save then fails.
+	now, serr := c.store.Size(uuid)
+	ev.changed = serr != nil || now != was
+	if err != nil {
+		return false, err
+	}
 	exported := len(c.connectionsOf(uuid)) > 0
-	if err := c.persistOnly(ctx, ev, func() error {
-		if t := c.object(uuid); t != nil {
-			t.Capacity = newSize
-		}
+	err = c.commit(ctx, ev, func() error {
+		c.object(uuid).Capacity = newSize
 		return nil
-	}); err != nil {
-		return exported, err
+	})
+	if err != nil && c.object(uuid).Capacity != newSize {
+		return false, err
 	}
-	// The backing file is bigger; the kernel has to be told, which is a
-	// reconcile and not a persist.
-	if _, err := c.reconcile(ctx); err != nil {
-		ev.noteReconcile(reconcileFailed)
-		return exported, err
+	if err != nil && exported {
+		err = fmt.Errorf("%w; the new size is recorded, so once this is resolved every "+
+			"connected initiator must rescan to see it", err)
 	}
-	ev.noteReconcile(reconcileSucceeded)
-	return exported, nil
+	return exported, err
+}
+
+// adoptStorage compares the records with the directories on disk. A directory
+// with no record is set aside, never deleted: a restored database is older than
+// the disk, so it may be somebody's data. A record with no directory is kept
+// and marked, because it is the only evidence that the object existed.
+//
+// Directories without any database are refused: the records have been lost, and
+// setting every object aside would make that harder to put right. Caller must
+// hold c.mu.
+func (c *Coordinator) adoptStorage(dbExisted bool) error {
+	dirs, err := c.store.ObjectDirs()
+	if err != nil {
+		return err
+	}
+	if !dbExisted && len(dirs) > 0 {
+		return c.lostRecords(len(dirs))
+	}
+	known := map[string]bool{}
+	for _, o := range c.st.Objects {
+		known[o.UUID] = true
+	}
+	for _, d := range dirs {
+		if known[d] {
+			continue
+		}
+		q, err := c.store.Quarantine(d)
+		if err != nil {
+			return err
+		}
+		applog.Warn(context.Background(), c.logger(), eventStorageQuarantined,
+			"object directory has no record; set aside with its data intact",
+			"directory", d, "quarantined_as", q)
+	}
+	for _, o := range c.st.Objects {
+		// The recorded state is the last start's finding, and the file may
+		// have been put back since.
+		o.State, err = c.examineBacking(o)
+		if err != nil {
+			return err
+		}
+	}
+	return nil
+}
+
+// examineBacking reports the state of an object's backing file, and logs one
+// that is missing or has lost data.
+func (c *Coordinator) examineBacking(o *Object) (state string, err error) {
+	size, err := c.store.Size(o.UUID)
+	switch {
+	case errors.Is(err, fs.ErrNotExist):
+		applog.Warn(context.Background(), c.logger(), eventStorageMissing,
+			"object has a record but no backing file",
+			"resource_kind", string(o.Kind), "resource_name", o.Name,
+			"resource_id", o.UUID, "state", stateMissing)
+		return stateMissing, nil
+	case err != nil:
+		// Unreadable is not missing, and exporting without it would
+		// withdraw a device its initiators may be using.
+		return "", fmt.Errorf("appliance: cannot examine %s %q: %w", o.Kind, o.Name, err)
+	case size < o.servedSize():
+		// The kernel would present the recorded size and answer reads
+		// past the end of the file with zeros and a good status (linux
+		// v6.6 drivers/target/target_core_file.c:348). Growing the file
+		// back would do the same. A longer file is an interrupted grow.
+		applog.Warn(context.Background(), c.logger(), eventStorageTruncated,
+			"backing file is shorter than the recorded size, so data is missing from it. "+
+				"Restore the file and restart",
+			"resource_kind", string(o.Kind), "resource_name", o.Name,
+			"resource_id", o.UUID, "state", stateTruncated,
+			"size_bytes", o.Capacity, "file_bytes", size)
+		return stateTruncated, nil
+	}
+	return stateReady, nil
+}
+
+// checkReady refuses to build on an object whose backing file has lost data.
+// It looks again, because the file may have been damaged since startup.
+// Caller must hold c.mu.
+func (c *Coordinator) checkReady(ctx context.Context, o *Object) error {
+	state := o.State
+	if state == stateReady {
+		var err error
+		if state, err = c.examineBacking(o); err != nil {
+			return err
+		}
+	}
+	if state == stateReady {
+		return nil
+	}
+	// An exported object keeps its state: changing it would withdraw a live
+	// device at the next reconcile, and startup decides that.
+	if len(c.connectionsOf(o.UUID)) == 0 {
+		o.State = state
+		c.publish(ctx, nil)
+	}
+	return statusErrCode(http.StatusConflict, CodeUnsupportedState,
+		"%s %q is %s", o.Kind, o.Name, state)
 }

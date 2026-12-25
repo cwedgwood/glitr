@@ -1,6 +1,7 @@
 package appliance
 
 import (
+	"bytes"
 	"context"
 	"encoding/json"
 	"errors"
@@ -8,8 +9,11 @@ import (
 	"net/http/httptest"
 	"os"
 	"path/filepath"
+	"slices"
 	"strings"
+	"syscall"
 	"testing"
+	"time"
 )
 
 // TestBackupSignalClearsWhenBackupsRecover.
@@ -33,9 +37,7 @@ func TestBackupSignalClearsWhenBackupsRecover(t *testing.T) {
 	c := bareCoordinator(t)
 
 	// A remembered failure, as a previous persist would have left it.
-	c.healthMu.Lock()
-	c.backupErr = errors.New("link /db.bak: no space left on device")
-	c.healthMu.Unlock()
+	c.publish(context.Background(), func(h *Health) { h.BackupErr = "link /db.bak: no space left on device" })
 
 	if c.HealthSnapshot().BackupErr == "" {
 		t.Fatal("the fixture did not take; this cannot test anything")
@@ -118,6 +120,119 @@ func TestBackupSignalRecordsARealLinkFailure(t *testing.T) {
 	}
 }
 
+// Writes that keep failing must not push out the backups an operator would
+// recover from.
+func TestAFailedSaveRotatesNoBackups(t *testing.T) {
+	c := bareCoordinator(t)
+	for range dbBackupsKept + 1 {
+		if err := c.persist(context.Background(), nil); err != nil {
+			t.Fatal(err)
+		}
+	}
+	before, err := backupsOf(c.dbPath)
+	if err != nil || len(before) != dbBackupsKept {
+		t.Fatalf("setup: %d backups (%v), want %d", len(before), err, dbBackupsKept)
+	}
+
+	blockPersist(t, c)
+	if err := c.persist(context.Background(), nil); err == nil {
+		t.Fatal("setup: the save must fail")
+	}
+	if after, err := backupsOf(c.dbPath); err != nil || !slices.Equal(after, before) {
+		t.Errorf("a failed save changed the backups (%v):\nfrom %v\nto   %v", err, before, after)
+	}
+}
+
+func TestOneGenerationIsBackedUpOnce(t *testing.T) {
+	path := filepath.Join(t.TempDir(), "db")
+	now := time.Now()
+	for i := range 3 {
+		if i != 1 { // the second save got no further than its backup
+			if err := errors.Join(os.WriteFile(path+".tmp", nil, 0o600), os.Rename(path+".tmp", path)); err != nil {
+				t.Fatal(err)
+			}
+		}
+		if err := linkBackup(path, now.Add(time.Duration(i)*time.Second)); err != nil {
+			t.Fatal(err)
+		}
+	}
+	if got, err := backupsOf(path); err != nil || len(got) != 2 {
+		t.Errorf("backups = %q, %v, want one for each of two generations", got, err)
+	}
+}
+
+// The same, when what keeps failing is the rename: the backup made by the
+// attempt must push nothing out before the database is replaced.
+func TestABackupIsRemovedOnlyOnceTheSaveIsInPlace(t *testing.T) {
+	c := bareCoordinator(t)
+	for range dbBackupsKept + 1 {
+		if err := c.persist(context.Background(), nil); err != nil {
+			t.Fatal(err)
+		}
+	}
+	fd, err := syscall.InotifyInit()
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer syscall.Close(fd)
+	if _, err := syscall.InotifyAddWatch(fd, filepath.Dir(c.dbPath),
+		syscall.IN_MOVED_TO|syscall.IN_DELETE); err != nil {
+		t.Fatal(err)
+	}
+	if err := c.persist(context.Background(), nil); err != nil {
+		t.Fatal(err)
+	}
+	buf := make([]byte, 4096)
+	n, err := syscall.Read(fd, buf)
+	if err != nil {
+		t.Fatal(err)
+	}
+	saved := bytes.Index(buf[:n], []byte(filepath.Base(c.dbPath)+"\x00"))
+	removed := bytes.Index(buf[:n], []byte(".bak."))
+	if saved < 0 || removed < 0 || removed < saved {
+		t.Errorf("the save was seen at %d and the removal at %d, want both in that order",
+			saved, removed)
+	}
+}
+
+func TestACopyMadeByHandIsNotABackup(t *testing.T) {
+	c := bareCoordinator(t)
+	byHand := []string{c.dbPath + ".bak.0-before-upgrade", c.dbPath + ".bak.zz",
+		c.dbPath + ".bak.20200102T030405,000000000Z"}
+	for _, f := range byHand {
+		if err := os.WriteFile(f, nil, 0o600); err != nil {
+			t.Fatal(err)
+		}
+	}
+	for range dbBackupsKept + 2 {
+		if err := c.persist(context.Background(), nil); err != nil {
+			t.Fatal(err)
+		}
+	}
+	for _, f := range byHand {
+		if _, err := os.Stat(f); err != nil {
+			t.Errorf("pruned a file that is not ours: %v", err)
+		}
+	}
+	if baks, err := backupsOf(c.dbPath); err != nil || len(baks) != dbBackupsKept {
+		t.Errorf("%d backups kept (%v), want %d", len(baks), err, dbBackupsKept)
+	}
+	if err := c.lostRecords(1); strings.Contains(err.Error(), ".bak.zz") {
+		t.Errorf("offered a file that is not a backup: %v", err)
+	}
+}
+
+func TestBackupsThatCannotBeListedAreNotReportedAbsent(t *testing.T) {
+	c := bareCoordinator(t)
+	if err := c.persist(context.Background(), nil); err != nil {
+		t.Fatal(err)
+	}
+	failDirSync(t, filepath.Dir(c.dbPath))
+	if err := c.lostRecords(1); !strings.Contains(err.Error(), "could not be determined") {
+		t.Errorf("err = %v, want it to say the backups could not be listed", err)
+	}
+}
+
 // TestHealthServesTheBackupSignal closes the wire contract from the server
 // end.
 //
@@ -129,9 +244,7 @@ func TestBackupSignalRecordsARealLinkFailure(t *testing.T) {
 // "ok", which is exactly why the field has to be readable.
 func TestHealthServesTheBackupSignal(t *testing.T) {
 	c := bareCoordinator(t)
-	c.healthMu.Lock()
-	c.backupErr = errors.New("link /db.bak: no space left on device")
-	c.healthMu.Unlock()
+	c.publish(context.Background(), func(h *Health) { h.BackupErr = "link /db.bak: no space left on device" })
 
 	srv := httptest.NewServer(Handler(c))
 	defer srv.Close()

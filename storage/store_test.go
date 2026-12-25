@@ -1,13 +1,19 @@
 package storage
 
 import (
+	"bytes"
+	"errors"
 	"os"
 	"path/filepath"
 	"strings"
+	"syscall"
 	"testing"
 )
 
-const testUUID = "3f2504e0-4f89-11d3-9a0c-0305e82c3301"
+const (
+	testUUID  = "3f2504e0-4f89-11d3-9a0c-0305e82c3301"
+	cloneUUID = "3f2504e0-4f89-11d3-9a0c-0305e82c3302"
+)
 
 func newStore(t *testing.T) *Store {
 	t.Helper()
@@ -16,6 +22,15 @@ func newStore(t *testing.T) *Store {
 		t.Fatal(err)
 	}
 	return s
+}
+
+func exists(t *testing.T, s *Store, uuid string) bool {
+	t.Helper()
+	_, err := s.Size(uuid)
+	if err != nil && !errors.Is(err, os.ErrNotExist) {
+		t.Fatal(err)
+	}
+	return err == nil
 }
 
 func TestCreateMakesASparseFileOfTheRightSize(t *testing.T) {
@@ -30,16 +45,12 @@ func TestCreateMakesASparseFileOfTheRightSize(t *testing.T) {
 	if got != 1<<20 {
 		t.Errorf("size = %d, want %d", got, 1<<20)
 	}
-	if !s.Exists(testUUID) {
-		t.Error("Exists says no after Create")
-	}
-	// Sparse: the file is a megabyte long and has been given almost nothing.
-	var st os.FileInfo
-	if st, err = os.Stat(s.DiskPath(testUUID)); err != nil {
+	var st syscall.Stat_t
+	if err := syscall.Stat(s.DiskPath(testUUID), &st); err != nil {
 		t.Fatal(err)
 	}
-	if st.Size() != 1<<20 {
-		t.Errorf("stat size = %d", st.Size())
+	if used := st.Blocks * 512; used > 64<<10 { // st_blocks is always in 512s
+		t.Errorf("a new file already occupies %d bytes, want next to none", used)
 	}
 }
 
@@ -64,7 +75,7 @@ func TestCreateRefusesADangerousIdentifier(t *testing.T) {
 	}
 }
 
-func TestResizeGrowsAndRefusesToShrink(t *testing.T) {
+func TestResizeGrowsAndNeverShrinks(t *testing.T) {
 	s := newStore(t)
 	if err := s.Create(testUUID, 1<<20); err != nil {
 		t.Fatal(err)
@@ -80,8 +91,11 @@ func TestResizeGrowsAndRefusesToShrink(t *testing.T) {
 	if err := s.Resize(testUUID, 2<<20); err != nil {
 		t.Errorf("resize to the current size must succeed: %v", err)
 	}
-	if err := s.Resize(testUUID, 1<<20); err == nil {
-		t.Error("shrink must be refused: the bytes above the new end are somebody's data")
+	if err := s.Resize(testUUID, 1<<20); err != nil {
+		t.Errorf("a file already long enough must be accepted: %v", err)
+	}
+	if got, _ := s.Size(testUUID); got != 2<<20 {
+		t.Errorf("size = %d, want the %d it had: the bytes above are somebody's data", got, 2<<20)
 	}
 }
 
@@ -93,7 +107,7 @@ func TestDeleteRemovesTheBytes(t *testing.T) {
 	if err := s.Delete(testUUID); err != nil {
 		t.Fatal(err)
 	}
-	if s.Exists(testUUID) {
+	if exists(t, s, testUUID) {
 		t.Error("the object survived Delete")
 	}
 }
@@ -173,7 +187,7 @@ func TestQuarantineKeepsTheData(t *testing.T) {
 	if string(data) != "PRECIOUS" {
 		t.Errorf("the data changed: %q", data)
 	}
-	if s.Exists(testUUID) {
+	if exists(t, s, testUUID) {
 		t.Error("the original name must be gone after quarantine")
 	}
 	if got := s.Quarantined(); len(got) != 1 || got[0] != q {
@@ -195,35 +209,58 @@ func TestCloneNeedsARealSource(t *testing.T) {
 	}
 }
 
-// Reflink needs a filesystem that supports FICLONE, which the usual tmpdir
-// (ext4 or overlayfs) does not, so the copying path is proved in the live
-// suites. What is asserted here is that a failure is REPORTED rather than
-// leaving a half-made object behind.
+// The source is a directory, which no filesystem will reflink, so this fails
+// wherever it runs.
 func TestCloneLeavesNothingBehindWhenItFails(t *testing.T) {
-	root := t.TempDir()
-	s := newStoreAt(t, root)
+	s := newStore(t)
+	if err := os.MkdirAll(s.DiskPath(testUUID), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	if err := s.Clone(testUUID, cloneUUID); err == nil {
+		t.Fatal("setup: cloning a directory must fail")
+	}
+	// Read directly: ObjectDirs hides a leftover staging directory.
+	entries, err := os.ReadDir(s.objsDir())
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(entries) != 1 || entries[0].Name() != testUUID {
+		t.Errorf("a failed clone left something behind: %v", entries)
+	}
+}
+
+func TestACloneHasTheBytesButNotLaterWrites(t *testing.T) {
+	s := newStore(t)
 	if err := s.Create(testUUID, 1<<20); err != nil {
 		t.Fatal(err)
 	}
-	const dst = "3f2504e0-4f89-11d3-9a0c-0305e82c3302"
-	if err := s.Clone(testUUID, dst); err != nil {
-		// Expected on a filesystem without reflink support.
-		if s.Exists(dst) {
-			t.Error("a failed clone must not leave the destination behind")
+	before := bytes.Repeat([]byte("before"), 4096)
+	writeAt(t, s.DiskPath(testUUID), before)
+	if err := s.Clone(testUUID, cloneUUID); err != nil {
+		if errors.Is(err, syscall.EOPNOTSUPP) || errors.Is(err, syscall.ENOTTY) {
+			t.Skipf("needs a reflink filesystem: %v", err)
 		}
-		dirs, derr := s.ObjectDirs()
-		if derr != nil {
-			t.Fatal(derr)
-		}
-		for _, d := range dirs {
-			if d == dst {
-				t.Error("a failed clone left a committed directory")
-			}
-		}
-		return
+		t.Fatal(err)
 	}
-	// On a reflink-capable filesystem it should simply have worked.
-	if !s.Exists(dst) {
-		t.Error("clone reported success but the object is not there")
+	writeAt(t, s.DiskPath(testUUID), []byte("after"))
+
+	got, err := os.ReadFile(s.DiskPath(cloneUUID))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(got) != 1<<20 || !bytes.HasPrefix(got, before) {
+		t.Errorf("the clone is %d bytes and starts %q, want the source as it was", len(got), got[:12])
+	}
+}
+
+func writeAt(t *testing.T, path string, b []byte) {
+	t.Helper()
+	f, err := os.OpenFile(path, os.O_WRONLY, 0)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer f.Close()
+	if _, err := f.WriteAt(b, 0); err != nil {
+		t.Fatal(err)
 	}
 }

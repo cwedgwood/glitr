@@ -1,79 +1,38 @@
-// Package configfs is a thin, LIO-agnostic wrapper over the kernel
-// configfs filesystem. It performs filesystem operations only —
-// directory reads, attribute reads/writes, object create/remove and
-// symlink handling — and contains no knowledge of LIO object semantics.
+// Package configfs reads and writes the kernel's configfs filesystem. It knows
+// nothing of what the objects in it are.
 //
-// This is the lowest layer: its sole job is "in-core intent -> configfs",
-// best-effort. It has no notion of LIO objects, dependency ordering or
-// identity (those live one layer up, in package lio).
+// What every caller has to live with:
 //
-// Three hard, non-obvious properties of configfs are inherited by every
-// caller and are called out here so they are not rediscovered repeatedly:
+//   - Nothing here can be cancelled. An operation can block in the kernel, as
+//     removing a LUN does until its I/O is done, and so blocks its caller and
+//     whatever lock that holds.
+//   - Nothing here is stored. The tree is the kernel's own state, empty at each
+//     boot. What the kernel refuses to change on a live object is still gone once
+//     the object is removed and made again.
 //
-//   - Single-write attributes: a configfs attribute MUST be delivered in
-//     exactly one write(2). See WriteAttr, the single chokepoint for all
-//     attribute writes.
-//
-//   - Blocking, uncancellable ops: these are plain synchronous file
-//     operations with no timeout or cancellation. Some configfs operations
-//     block *in the kernel* — e.g. removing a LUN can wait for in-flight
-//     I/O to quiesce, and an enable can wait on device setup. There is no
-//     way to cancel a syscall already in the kernel, so callers that hold a
-//     lock across these ops (e.g. the appliance coordinator holding the
-//     host writer-lock across a reconcile) can stall until the kernel
-//     returns. This is a property of configfs, not a bug to be worked
-//     around here.
-//
-//   - IN-CORE STATE, NOT DURABLE STORAGE: configfs is a kernel-memory
-//     filesystem. Nothing under Root survives a reboot -- the entire tree
-//     is empty on boot and is rebuilt from the caller's own durable records
-//     (for glitr, the appliance db, via startup replay). It looks like a
-//     filesystem and it is mounted under /sys, which invites reading it as
-//     persistent configuration. It is not.
-//
-//     This distinction changes conclusions, so it is spelled out rather
-//     than left to be inferred. Anything the kernel refuses to change on a
-//     LIVE object -- LIO's create-time attributes are the main case, see
-//     lio.Report.Drift -- is NOT thereby permanent. It persists only for
-//     the lifetime of the object in memory. A daemon restart preserves it
-//     (the tree stays up underneath the process, which is the point of
-//     replay); a host reboot, a tree purge, or anything that prunes and
-//     recreates the object clears it, because the object is then made
-//     afresh on the create path where the kernel has no objection.
-//
-//     MEASURED, not assumed (Azure Linux 3.0, kernel 6.6.144.1, 2026-07):
-//     a backstore carrying attrib/optimal_sectors=16384 against a desired
-//     0, exported and therefore unwritable, still read 16384 after
-//     upgrading and restarting the daemon -- and read 0 after a host
-//     reboot, while remaining exported. Two independent code reviewers
-//     concluded from the immutability alone that such a fleet could never
-//     converge; the measurement refutes that, and this note exists so the
-//     inference is not drawn a third time.
-//
-// Robust to bad input: every path component is expected to be a single
-// clean segment (an object name, IQN, attribute name, portal ip:port, …).
-// Each operation validates its components and returns an error for anything
-// that could escape Root — "..", ".", an empty segment, or a segment
-// containing a path separator. The layer checks and errors out rather than
-// trusting callers to pre-validate or silently sanitizing, so an untrusted
-// name (e.g. an IQN routed from the REST layer) cannot traverse outside the
-// configfs subtree.
+// Each part of a path has to be one segment. An operation refuses a part that is
+// empty, "." or "..", or that has a "/" in it, so that a name from outside can't
+// lead out of Root.
 package configfs
 
 import (
 	"errors"
 	"fmt"
+	"io"
+	"io/fs"
 	"os"
 	"path/filepath"
 	"strings"
 	"syscall"
+
+	"github.com/cwedgwood/glitr/lio/configfs/internal/plain"
 )
 
 // DefaultRoot is the mount point of the LIO target configfs subtree.
 const DefaultRoot = "/sys/kernel/config/target"
 
-// FS is a handle rooted at a configfs directory. All path arguments to
-// its methods are interpreted relative to Root.
+// FS is a configfs directory. Paths are given in parts, relative to Root, which has
+// to be absolute.
 type FS struct {
 	Root string
 }
@@ -84,49 +43,20 @@ func New(root string) *FS { return &FS{Root: root} }
 // Default returns an FS rooted at DefaultRoot.
 func Default() *FS { return &FS{Root: DefaultRoot} }
 
-// Path joins parts onto the root and returns the absolute path. It does
-// NOT validate the components (see validSeg); it is used internally after
-// validation and to build symlink targets from trusted, library-generated
-// segments. External callers should go through the operation methods
-// (Mkdir, WriteAttr, …), which validate.
+// Path returns the absolute path of parts, which it doesn't check.
 func (f *FS) Path(parts ...string) string {
 	return filepath.Join(append([]string{f.Root}, parts...)...)
 }
 
-// validSeg reports whether s is a single safe path segment: non-empty, not
-// "." or "..", and containing no path separator. Every configfs path
-// component is a single segment, so this is the containment guard — it
-// rejects traversal ("..", "a/b", absolute paths) at the boundary.
-func validSeg(s string) bool {
-	return s != "" && s != "." && s != ".." && !strings.ContainsRune(s, filepath.Separator) && !strings.ContainsRune(s, '/')
-}
-
-// checkParts validates every component, returning an error on the first
-// unsafe one. The layer errors out on bad input rather than sanitizing.
-func checkParts(parts []string) error {
-	for _, p := range parts {
-		if !validSeg(p) {
-			return fmt.Errorf("configfs: invalid path component %q (must be a single non-empty segment: no '/', not '.'/'..')", p)
-		}
-	}
-	return nil
-}
-
-// safePath validates parts and joins them onto Root. All operation methods
-// use it so an untrusted component cannot escape Root.
+// safePath returns the path of parts once it has checked them.
 func (f *FS) safePath(parts ...string) (string, error) {
-	// An empty Root is refused rather than joined. FS is a struct with one
-	// exported field, so &configfs.FS{} is an easy thing for a caller to
-	// write, and filepath.Join("", parts...) yields a RELATIVE path -- every
-	// operation would then resolve against the process's working directory,
-	// silently retargeting a library whose entire job is containment. New and
-	// Default are the intended constructors; this makes forgetting them an
-	// error instead of a surprise.
-	if f.Root == "" {
-		return "", errors.New("configfs: FS has no Root (use configfs.New or configfs.Default)")
+	if !filepath.IsAbs(f.Root) { // paths would follow the working directory
+		return "", fmt.Errorf("configfs: Root %q is not an absolute path", f.Root)
 	}
-	if err := checkParts(parts); err != nil {
-		return "", err
+	for _, p := range parts {
+		if p == "" || p == "." || p == ".." || strings.Contains(p, "/") {
+			return "", fmt.Errorf("configfs: invalid path component %q (must be a single non-empty segment: no '/', not '.'/'..')", p)
+		}
 	}
 	return f.Path(parts...), nil
 }
@@ -138,7 +68,7 @@ func (f *FS) Exists(parts ...string) (bool, error) {
 		return false, err
 	}
 	if _, err := os.Lstat(p); err != nil {
-		if os.IsNotExist(err) {
+		if errors.Is(err, fs.ErrNotExist) {
 			return false, nil
 		}
 		return false, err
@@ -146,89 +76,48 @@ func (f *FS) Exists(parts ...string) (bool, error) {
 	return true, nil
 }
 
-// Mkdir creates a single configfs object directory. Creating the
-// directory is what instantiates the corresponding kernel object.
-// It is not an error if the directory already exists.
-//
-// This is deliberately single-level (os.Mkdir, not MkdirAll): each level
-// of a configfs path is a distinct kernel object whose parent must already
-// exist, so silently creating intermediate directories would mask a real
-// missing-prerequisite. One consequence: the iSCSI fabric group
-// (<root>/iscsi) is a "makable group" that is NOT auto-created on a fresh
-// boot and must be Mkdir'd during host setup before any target is created.
+// Mkdir creates the directory, which makes the kernel object. It is not an error
+// if the directory exists. Its parent has to: each level is an object of its own,
+// and the kernel makes none of them on the way.
 func (f *FS) Mkdir(parts ...string) error {
 	p, err := f.safePath(parts...)
 	if err != nil {
 		return err
 	}
-	err = os.Mkdir(p, 0o755)
-	if err != nil && os.IsExist(err) {
-		// EEXIST only means "a name is here", not "the object directory
-		// exists". If it is a file or symlink, the kernel object was NOT
-		// instantiated — surface the original error rather than reporting a
-		// false success that fails cryptically at a later step.
+	err = plain.Mkdir(p)
+	if errors.Is(err, fs.ErrExist) {
+		// A file or a link of that name is no object.
 		if fi, lerr := os.Lstat(p); lerr == nil && fi.IsDir() {
 			return nil
 		}
-		return err
 	}
 	return err
 }
 
-// Rmdir destroys a configfs object directory, and ONLY a directory. It is not
-// an error if it is already gone.
+// Rmdir removes the directory, which destroys the kernel object. It is not an
+// error if it is gone.
 //
-// syscall.Rmdir, not os.Remove. configfs has two removal operations that mean
-// different things: rmdir on an object directory destroys a kernel object,
-// while unlink on a symlink UNMAPS something -- removing a LUN's backstore
-// link detaches storage from a live initiator. os.Remove tries unlink first
-// and falls back to rmdir, so it silently performs whichever the path happens
-// to allow, and a caller that passed the wrong one got the wrong operation and
-// a success.
-//
-// That was not hypothetical: unlinkAll removed LUN symlinks by calling this
-// function, relying on the fallback, so the code was already using one name
-// for both acts. They are separate now (see Unlink), and each refuses the
-// other's argument -- rmdir on a symlink is ENOTDIR, unlink on a directory is
-// EISDIR -- so a future mix-up fails loudly instead of unmapping storage.
-func (f *FS) Rmdir(parts ...string) error {
+// It refuses a link with ENOTDIR, and Unlink refuses a directory. os.Remove does
+// whichever the path allows, and unlinking the wrong thing detaches storage from
+// an initiator that is using it.
+func (f *FS) Rmdir(parts ...string) error { return f.remove("rmdir", plain.Rmdir, parts) }
+
+// Unlink removes a link, which unmaps what it leads to. It is not an error if it
+// is gone. See Rmdir.
+func (f *FS) Unlink(parts ...string) error { return f.remove("unlink", plain.Unlink, parts) }
+
+func (f *FS) remove(op string, call func(root, path string) error, parts []string) error {
 	p, err := f.safePath(parts...)
 	if err != nil {
 		return err
 	}
-	err = syscall.Rmdir(p)
-	if err == syscall.ENOENT {
-		return nil
-	}
-	if err != nil {
-		return &os.PathError{Op: "rmdir", Path: p, Err: err}
+	if err := call(f.Root, p); err != nil && err != syscall.ENOENT {
+		return &fs.PathError{Op: op, Path: p, Err: err}
 	}
 	return nil
 }
 
-// Unlink removes a configfs symlink -- the act that unmaps a LUN from its
-// backstore. It is not an error if it is already gone.
-//
-// Deliberately refuses a directory (EISDIR from the kernel): destroying an
-// object is a different act with a different consequence, and Rmdir is where
-// it lives.
-func (f *FS) Unlink(parts ...string) error {
-	p, err := f.safePath(parts...)
-	if err != nil {
-		return err
-	}
-	err = syscall.Unlink(p)
-	if err == syscall.ENOENT {
-		return nil
-	}
-	if err != nil {
-		return &os.PathError{Op: "unlink", Path: p, Err: err}
-	}
-	return nil
-}
-
-// ReadDir returns the child names of a directory, sorted. Only names
-// are returned (configfs has no meaningful modes to expose).
+// ReadDir returns the names in a directory, sorted.
 func (f *FS) ReadDir(parts ...string) ([]string, error) {
 	p, err := f.safePath(parts...)
 	if err != nil {
@@ -253,7 +142,7 @@ func (f *FS) IsDir(parts ...string) (bool, error) {
 	}
 	fi, err := os.Stat(p)
 	if err != nil {
-		if os.IsNotExist(err) {
+		if errors.Is(err, fs.ErrNotExist) {
 			return false, nil
 		}
 		return false, err
@@ -261,13 +150,8 @@ func (f *FS) IsDir(parts ...string) (bool, error) {
 	return fi.IsDir(), nil
 }
 
-// ReadAttr reads an attribute file and returns its value with the single
-// kernel-appended trailing newline removed.
-//
-// It strips exactly one trailing "\n" (via TrimSuffix), NOT all trailing
-// whitespace: a value that legitimately ends in a space or tab must round-
-// trip faithfully, otherwise a reconcile loop that compares written vs read
-// values would see permanent drift and never converge.
+// ReadAttr returns an attribute's value, without the newline that the kernel puts
+// after it. Other white space at the end is part of the value.
 func (f *FS) ReadAttr(parts ...string) (string, error) {
 	p, err := f.safePath(parts...)
 	if err != nil {
@@ -280,37 +164,17 @@ func (f *FS) ReadAttr(parts ...string) (string, error) {
 	return strings.TrimSuffix(string(b), "\n"), nil
 }
 
-// maxAttrWrite is the largest single-write payload configfs accepts for a
-// normal (simple) attribute: SIMPLE_ATTR_SIZE (4096) minus one byte the
-// kernel reserves for its NUL terminator. A write larger than this is
-// truncated by the kernel to a short write, which makes the Go runtime
-// issue a SECOND write(2) for the remainder — violating the single-write
-// contract below. WriteAttr rejects oversized values so that can never
-// happen. (All real LIO attribute values are far smaller.)
+// maxAttrWrite is the most that configfs takes in one write: SIMPLE_ATTR_SIZE less
+// a NUL (linux v6.6 fs/configfs/file.c fill_write_buffer).
 const maxAttrWrite = 4095
 
-// WriteAttr writes value (plus one trailing newline) to a configfs
-// attribute file.
+// WriteAttr writes value and a newline to an attribute, which has to exist: the
+// error for one that doesn't matches fs.ErrNotExist.
 //
-// HARD KERNEL CONTRACT — single write(2): configfs parses each write()
-// independently, so an attribute value MUST be delivered to the kernel in
-// exactly one write(2) syscall. It may NOT be built up incrementally,
-// streamed, chunked, or produced by multiple Write calls — a second write
-// is parsed as a second (malformed) value. This is a configfs requirement,
-// not something the Go runtime guarantees, which is why every attribute
-// write in the whole codebase funnels through this one function: there is
-// exactly one place to reason about the contract.
-//
-// Why the single write actually holds: it is NOT because os.WriteFile is
-// magically one syscall — os.File.Write loops on a short write and would
-// issue a second write(2). It holds because configfs consumes the whole
-// buffer in one go and returns the full count (no short write) AS LONG AS
-// the payload fits in maxAttrWrite bytes. WriteAttr enforces that bound, so
-// the runtime never has a remainder to loop on. This is the load-bearing
-// invariant; do not remove the length check.
-//
-// Do NOT replace this with buffered/streamed writing, and do NOT add a
-// second write path that bypasses this function.
+// configfs takes each write(2) as a whole value, so there is exactly one. If the
+// kernel takes only part of it the error is io.ErrShortWrite, and the attribute may
+// have changed. A value that is too long or has a NUL in it would be cut, and is
+// refused before that.
 func (f *FS) WriteAttr(value string, parts ...string) error {
 	p, err := f.safePath(parts...)
 	if err != nil {
@@ -319,69 +183,57 @@ func (f *FS) WriteAttr(value string, parts ...string) error {
 	if len(value)+1 > maxAttrWrite {
 		return fmt.Errorf("configfs: attribute value too large (%d bytes; max %d incl. newline)", len(value), maxAttrWrite)
 	}
-	return os.WriteFile(p, []byte(value+"\n"), 0o644)
-}
-
-// Symlink creates a symlink at linkParts pointing at the absolute path
-// target. LIO uses such symlinks to wire LUNs to backstores and mapped
-// LUNs to TPG LUNs. It is idempotent: it is not an error if a link already
-// resolving to the same target exists.
-//
-// configfs stores link bodies RELATIVE even when created from an absolute
-// target (readlink returns e.g. "../../../core/fileio_0/name"), so an
-// existing link must be resolved against its own directory before it is
-// compared — a naive string compare against the absolute target never
-// matches on real configfs. If a link already exists pointing at a
-// DIFFERENT target, the conflict is surfaced (this layer never silently
-// re-points a link; resolving conflicts is the upper layer's job). The
-// EEXIST from a concurrent identical create is also treated as idempotent
-// (re-resolve and accept if it now matches).
-func (f *FS) Symlink(target string, linkParts ...string) error {
-	if err := checkParts(linkParts); err != nil {
-		return err
+	if strings.ContainsRune(value, 0) {
+		return fmt.Errorf("configfs: attribute value %q has a NUL, where the kernel would end it", value)
 	}
-	link := f.Path(linkParts...)
-	if same, err := sameLinkTarget(link, target); err == nil && same {
-		return nil
-	}
-	if err := os.Symlink(target, link); err != nil {
-		if os.IsExist(err) {
-			// Raced with another creator (or a stale pre-check): accept if
-			// the link now resolves to the target we wanted.
-			if same, rerr := sameLinkTarget(link, target); rerr == nil && same {
-				return nil
-			}
-		}
-		return err
-	}
-	return nil
-}
-
-// sameLinkTarget reports whether the symlink at link resolves to the same
-// absolute path as target. It resolves a relative link body (how configfs
-// stores links) against the link's own directory before comparing. Returns
-// a non-nil error if link is not a symlink / cannot be read.
-func sameLinkTarget(link, target string) (bool, error) {
-	existing, err := os.Readlink(link)
+	attr, err := plain.Open(p)
 	if err != nil {
-		return false, err
+		return err
 	}
-	if !filepath.IsAbs(existing) {
-		existing = filepath.Join(filepath.Dir(link), existing)
+	// Not attr.Write, which writes what is left over as a second value.
+	n, err := syscall.Write(int(attr.Fd()), []byte(value+"\n"))
+	if err == nil && n <= len(value) {
+		err = io.ErrShortWrite
 	}
-	return filepath.Clean(existing) == filepath.Clean(target), nil
+	if err != nil {
+		err = &fs.PathError{Op: "write", Path: p, Err: err}
+	}
+	if cerr := attr.Close(); err == nil {
+		err = cerr
+	}
+	return err
 }
 
-// ReadLink returns the target of the symlink at parts.
-func (f *FS) ReadLink(parts ...string) (string, error) {
-	p, err := f.safePath(parts...)
+// Symlink links linkParts to the absolute path target. It is not an error if that
+// link exists. One that leads elsewhere is left as it is, and is an error.
+func (f *FS) Symlink(target string, linkParts ...string) error {
+	link, err := f.safePath(linkParts...)
+	if err != nil {
+		return err
+	}
+	err = plain.Symlink(target, link)
+	if errors.Is(err, fs.ErrExist) {
+		if cur, rerr := resolveLink(link); rerr == nil && cur == filepath.Clean(target) {
+			return nil
+		}
+	}
+	return err
+}
+
+// resolveLink returns the absolute path that link leads to. configfs gives the
+// link a relative body, whatever it was made with.
+func resolveLink(link string) (string, error) {
+	target, err := os.Readlink(link)
 	if err != nil {
 		return "", err
 	}
-	return os.Readlink(p)
+	if !filepath.IsAbs(target) {
+		target = filepath.Join(filepath.Dir(link), target)
+	}
+	return filepath.Clean(target), nil
 }
 
-// ListSymlinks returns the names of all symlink children of dir.
+// ListSymlinks returns the names of the links in a directory, sorted.
 func (f *FS) ListSymlinks(dirParts ...string) ([]string, error) {
 	p, err := f.safePath(dirParts...)
 	if err != nil {
@@ -400,32 +252,16 @@ func (f *FS) ListSymlinks(dirParts ...string) ([]string, error) {
 	return out, nil
 }
 
-// FindSymlink returns the name of the first symlink child of dir and
-// its resolved absolute target, or "" if none. LIO LUN/mapped-LUN
-// directories contain exactly one symlink (with a kernel-assigned name)
-// pointing at the linked object. configfs stores these links relative,
-// so the target is resolved to a cleaned absolute path.
+// FindSymlink returns the name of the first link in a directory and the absolute
+// path it leads to, or "" if there is none.
 func (f *FS) FindSymlink(dirParts ...string) (name, target string, err error) {
-	dir, err := f.safePath(dirParts...)
+	links, err := f.ListSymlinks(dirParts...)
+	if err != nil || len(links) == 0 {
+		return "", "", err
+	}
+	target, err = resolveLink(filepath.Join(f.Path(dirParts...), links[0]))
 	if err != nil {
 		return "", "", err
 	}
-	entries, err := os.ReadDir(dir)
-	if err != nil {
-		return "", "", err
-	}
-	for _, e := range entries {
-		if e.Type()&os.ModeSymlink != 0 {
-			link := filepath.Join(dir, e.Name())
-			t, lerr := os.Readlink(link)
-			if lerr != nil {
-				return "", "", lerr
-			}
-			if !filepath.IsAbs(t) {
-				t = filepath.Join(dir, t)
-			}
-			return e.Name(), filepath.Clean(t), nil
-		}
-	}
-	return "", "", nil
+	return links[0], target, nil
 }

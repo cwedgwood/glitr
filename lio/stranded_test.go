@@ -5,71 +5,51 @@ import (
 	"os"
 	"path/filepath"
 	"strings"
+	"syscall"
 	"testing"
 
 	"github.com/cwedgwood/glitr/lio/configfs"
 )
 
-// stageStranded builds a tree with one backstore holding a reservation and one
-// ACL, so the ISID comparison has both sides to read.
-func stageStranded(t *testing.T, holderISID, sessionISID string) (Config, *configfs.FS) {
-	t.Helper()
-	holder := "No SPC-3 Reservation holder"
-	if holderISID != "" {
-		holder = "SPC-3 Reservation: iSCSI Initiator: " + strandedInitiator + ",i,0x" + holderISID
-	}
-	return stageStrandedFull(t, holder, sessionISID, "Write Exclusive Access, Registrants Only")
-}
-
 const (
 	strandedTargetIQN = "iqn.2026-01.example:t"
 	strandedInitiator = "iqn.1993-08.org.debian:01:a"
+	strandedHolder    = "SPC-3 Reservation: iSCSI Initiator: " + strandedInitiator
 )
 
-// stageStrandedFull stages the res_holder line, res_pr_type and the ACL info
-// verbatim, so a test can exercise a holder rendering the convenience wrapper
-// does not build.
-//
-// Every caller gets a cfg that carries BOTH the backstore and the target. An
-// earlier version of TestHolderWithoutAnISIDIsNotReported staged only the
-// backstore, so liveISIDs found no ACL and StrandedReservations returned early
-// on "no live session" -- the test passed without ever reaching the holder
-// parse it was written to check, and passed identically when the holder DID
-// carry an ISID.
-func stageStrandedFull(t *testing.T, holderLine, sessionISID, resType string) (Config, *configfs.FS) {
+// stageStranded builds a tree in which strandedInitiator holds a reservation, that
+// it registered for in session 00023d000004 through tpgt_1, and is logged in there
+// as 00023d000007, its only session. It is certain to be stranded, and each case
+// changes one thing.
+func stageStranded(t *testing.T) (Config, *Manager) {
 	t.Helper()
 	root := t.TempDir()
 	b := testBackstore()
 	stageBackstoreDir(t, root, b)
-	fs := configfs.New(root)
-
-	if err := fs.WriteAttr(holderLine, append(b.objPath(), "pr", "res_holder")...); err != nil {
-		t.Fatal(err)
-	}
-	if resType != "" {
-		if err := fs.WriteAttr("SPC-3 Reservation Type: "+resType,
-			append(b.objPath(), "pr", "res_pr_type")...); err != nil {
-			t.Fatal(err)
-		}
-	}
-
-	stageACL(t, root, strandedTargetIQN, 1, strandedInitiator, sessionISID)
-	// The kernel publishes how many sessions are live, and the check compares
-	// against it: without this the fixture describes a target whose session
-	// count cannot be read, which is deliberately undecidable rather than
-	// stranded. One session, one visible ACL -- the case where a mismatch IS
-	// evidence.
-	live := 0
-	if sessionISID != "" {
-		live = 1
-	}
-	stageSessionCount(t, root, strandedTargetIQN, live)
-
-	cfg := Config{
+	m := New(configfs.New(root))
+	stagePR(t, m.fs, b, map[string]string{
+		"res_pr_registered_i_pts": liveRegs(strandedInitiator, uint64(1), iqnB, uint64(2)),
+		"res_holder":              strandedHolder + ",i,0x00023d000004",
+		"res_pr_type":             "SPC-3 Reservation Type: Write Exclusive Access, Registrants Only",
+	})
+	stageHolderPort(t, m.fs, b, strandedTargetIQN, 1)
+	stageACL(t, root, strandedTargetIQN, 1, strandedInitiator, "00023d000007")
+	stageSessionCount(t, root, strandedTargetIQN, 1)
+	return Config{
 		Backstores: []Backstore{b},
 		Targets:    []Target{{IQN: strandedTargetIQN, TPGs: []TPG{{Tag: 1, Enable: true}}}},
+	}, m
+}
+
+// stageHolderPort writes the port a reservation's holder registered through.
+func stageHolderPort(t *testing.T, fs *configfs.FS, b Backstore, iqn string, tag int) {
+	t.Helper()
+	if err := stageAttr(fs, fmt.Sprintf("SPC-3 Reservation: iSCSI Target Node Endpoint: %s\n"+
+		"SPC-3 Reservation: Relative Port Identifier Tag: 7 iSCSI Portal Group Tag: %d "+
+		"iSCSI Logical Unit: 0\n", iqn, tag),
+		append(b.objPath(), "pr", "res_pr_holder_tg_port")...); err != nil {
+		t.Fatal(err)
 	}
-	return cfg, fs
 }
 
 // stageACL writes an ACL info attribute, either logged out or carrying a
@@ -110,257 +90,145 @@ func stageSessionCount(t *testing.T, root, iqn string, n int) {
 	}
 }
 
-// TestStrandedIsReportedWhenTheHolderIsLoggedInWithADifferentISID is the
-// condition itself: the reservation is live and enforcing, and its holder is
-// present but cannot address it.
-func TestStrandedIsReportedWhenTheHolderIsLoggedInWithADifferentISID(t *testing.T) {
-	cfg, fs := stageStranded(t, "00023d000004", "00023d000007")
-	got := New(fs).StrandedReservations(cfg).Stranded
-	if len(got) != 1 {
-		t.Fatalf("expected the stranded reservation to be reported, got %v", got)
+// TestStrandedReservations: a strand is claimed only if it is certain. A false one
+// leads someone to break a fence that is in use.
+func TestStrandedReservations(t *testing.T) {
+	pr := func(attr, v string) func(*testing.T, *Config, *Manager) {
+		return func(t *testing.T, cfg *Config, m *Manager) {
+			stagePR(t, m.fs, cfg.Backstores[0], map[string]string{attr: v})
+		}
 	}
-	if got[0].WantISID != "00023d000004" || got[0].LiveISID != "00023d000007" {
-		t.Errorf("both identifiers must be reported so an operator can see the "+
-			"mismatch, got %+v", got[0])
+	info := func(session string) func(*testing.T, *Config, *Manager) {
+		return func(t *testing.T, _ *Config, m *Manager) {
+			stageACL(t, m.fs.Root, strandedTargetIQN, 1, strandedInitiator, session)
+		}
 	}
-	if msg := got[0].String(); msg == "" {
-		t.Error("the report must render for a human")
+	sessions := func(n int) func(*testing.T, *Config, *Manager) {
+		return func(t *testing.T, _ *Config, m *Manager) { stageSessionCount(t, m.fs.Root, strandedTargetIQN, n) }
 	}
-}
-
-// TestMatchingISIDIsNotReported: the ordinary case. A target reboot PRESERVES
-// the ISID, which is exactly what APTPL exists for, and reporting that would
-// make the signal noise.
-func TestMatchingISIDIsNotReported(t *testing.T) {
-	cfg, fs := stageStranded(t, "00023d000004", "00023d000004")
-	if got := New(fs).StrandedReservations(cfg).Stranded; len(got) != 0 {
-		t.Errorf("a holder whose session still matches is not stranded, got %v", got)
+	// twoGroups gives the holder a session on tpgt_2 too, with the identifier that
+	// it registered with.
+	twoGroups := func(port int) func(*testing.T, *Config, *Manager) {
+		return func(t *testing.T, cfg *Config, m *Manager) {
+			stageACL(t, m.fs.Root, strandedTargetIQN, 2, strandedInitiator, "00023d000004")
+			stageSessionCount(t, m.fs.Root, strandedTargetIQN, 2)
+			stageHolderPort(t, m.fs, cfg.Backstores[0], strandedTargetIQN, port)
+			cfg.Targets[0].TPGs = append(cfg.Targets[0].TPGs, TPG{Tag: 2, Enable: true})
+		}
 	}
-}
-
-// TestLoggedOutHolderIsNotReported is the false-alarm guard, and the reason
-// this check requires a LIVE session rather than merely a mismatch.
-//
-// An initiator with no session may return with the same identifier -- a target
-// reboot preserves it -- so "absent" is not evidence of stranding. Reporting it
-// would recreate the class of false alarm aptplcheck.go was written to remove.
-func TestLoggedOutHolderIsNotReported(t *testing.T) {
-	cfg, fs := stageStranded(t, "00023d000004", "")
-	if got := New(fs).StrandedReservations(cfg).Stranded; len(got) != 0 {
-		t.Errorf("a holder with no session may come back with the same id and is not "+
-			"stranded, got %v", got)
-	}
-}
-
-// TestHolderWithoutAnISIDIsNotReported: the ",i,0x..." suffix appears only when
-// isid_present_at_reg is set. Without it the kernel accepts PR commands from
-// any session, so the holder cannot be stranded.
-//
-// The cfg here carries a LIVE, MISMATCHED session deliberately. Everything
-// except the missing suffix is set up to produce a report, so the suffix is
-// the only thing that can suppress it -- see stageStrandedFull for the earlier
-// version of this test, which staged no target and therefore passed without
-// reaching the holder parse at all.
-func TestHolderWithoutAnISIDIsNotReported(t *testing.T) {
-	cfg, fs := stageStrandedFull(t,
-		"SPC-3 Reservation: iSCSI Initiator: "+strandedInitiator,
-		"00023d000007",
-		"Write Exclusive Access, Registrants Only")
-	if got := New(fs).StrandedReservations(cfg).Stranded; len(got) != 0 {
-		t.Errorf("a registration with no ISID accepts commands from any session, got %v", got)
-	}
-
-	// The control: the SAME staging with the suffix present must report, or
-	// the test above proves nothing.
-	cfg, fs = stageStranded(t, "00023d000004", "00023d000007")
-	if got := New(fs).StrandedReservations(cfg).Stranded; len(got) != 1 {
-		t.Fatalf("control: the identical fixture WITH an ISID must report, got %v", got)
-	}
-}
-
-// TestAllRegistrantsIsNotReported: for the ALL REGISTRANTS types every
-// registrant is a reservation holder (linux v6.6
-// drivers/target/target_core_pr.c:70-84), so any of them can release it and a
-// rotated ISID on the nominal holder strands nothing.
-func TestAllRegistrantsIsNotReported(t *testing.T) {
-	for _, rt := range []string{
-		"Write Exclusive Access, All Registrants",
-		"Exclusive Access, All Registrants",
+	for name, tc := range map[string]struct {
+		change   func(*testing.T, *Config, *Manager)
+		stranded bool
+	}{
+		"another session":            {info("00023d000008"), true},
+		"another session, one group": {twoGroups(1), true},
+		// The restart of a target preserves the identifier.
+		"the same session": {info("00023d000004"), false},
+		// The kernel looks the registration up by its ACL and identifier, so only a
+		// session on the target port that it was made through counts.
+		"the same session, its group": {twoGroups(2), false},
+		"logged out":                  {info(""), false},
+		"no reservation":              {pr("res_holder", noHolder), false},
+		"any session will do":         {pr("res_holder", strandedHolder), false},
+		"SPC-2":                       {pr("res_holder", "SPC-2 Reservation: iSCSI Initiator: "+strandedInitiator), false},
+		"holder unreadable":           {pr("res_holder", strandedHolder+",i,0x0002"), false},
+		"write, all registrants":      {pr("res_pr_type", "SPC-3 Reservation Type: "+prTypes[prTypeWriteExclusiveAllReg]), false},
+		"access, all registrants":     {pr("res_pr_type", "SPC-3 Reservation Type: "+prTypes[prTypeExclusiveAccessAllReg]), false},
+		"type unreadable":             {pr("res_pr_type", ""), false},
+		"port unreadable":             {pr("res_pr_holder_tg_port", ""), false},
+		// The kernel shows the last active session of an ACL, so the one that
+		// registered may be another path.
+		"multipath":             {sessions(4), false},
+		"fewer than are shown":  {sessions(0), false},
+		"session count missing": {func(t *testing.T, _ *Config, m *Manager) { removeSessionCount(t, m) }, false},
+		"session malformed": {func(t *testing.T, _ *Config, m *Manager) {
+			err := stageAttr(m.fs, "LIO Session ID: 1   ISID: 0x00 02  TSIH: 1  SessionType: Normal",
+				append(aclPath(strandedTargetIQN, 1, strandedInitiator), "info")...)
+			if err != nil {
+				t.Fatal(err)
+			}
+		}, false},
 	} {
-		cfg, fs := stageStrandedFull(t,
-			"SPC-3 Reservation: iSCSI Initiator: "+strandedInitiator+",i,0x00023d000004",
-			"00023d000007", rt)
-		if got := New(fs).StrandedReservations(cfg).Stranded; len(got) != 0 {
-			t.Errorf("%s: any registrant can release this, so it is not stranded, got %v", rt, got)
-		}
+		t.Run(name, func(t *testing.T) {
+			cfg, m := stageStranded(t)
+			tc.change(t, &cfg, m)
+			got := m.StrandedReservations(cfg)
+			if (len(got) == 1) != tc.stranded || len(got) > 1 {
+				t.Fatalf("got %v, want stranded %v", got, tc.stranded)
+			}
+			for _, s := range got {
+				for _, want := range []string{cfg.Backstores[0].Name, s.Holder, "00023d000004", s.SessionISID, s.Type} {
+					if want == "" || !strings.Contains(s.String(), want) {
+						t.Errorf("%q does not mention %q", s, want)
+					}
+				}
+			}
+		})
 	}
 }
 
-// TestUnreadableReservationTypeStillReports: the type QUALIFIES a holder that
-// is already established, so failing to read it loses a detail rather than
-// inverting the answer. Going quiet on an unreadable qualifier would hide a
-// real stranded reservation behind a diagnostic failure.
-func TestUnreadableReservationTypeStillReports(t *testing.T) {
-	cfg, fs := stageStrandedFull(t,
-		"SPC-3 Reservation: iSCSI Initiator: "+strandedInitiator+",i,0x00023d000004",
-		"00023d000007", "")
-	got := New(fs).StrandedReservations(cfg).Stranded
-	if len(got) != 1 {
-		t.Fatalf("an unreadable type must not suppress the report, got %v", got)
-	}
-	if got[0].ResType != "" {
-		t.Errorf("the type must be reported as unknown, not guessed: %q", got[0].ResType)
-	}
-}
-
-// TestMalformedSessionISIDIsNotReported: a bad extraction would manufacture a
-// MISMATCH, and with it a false stranded report. The extraction is part of the
-// measurement, so the shape is validated rather than trusted.
-func TestMalformedSessionISIDIsNotReported(t *testing.T) {
-	root := t.TempDir()
-	b := testBackstore()
-	stageBackstoreDir(t, root, b)
-	fs := configfs.New(root)
-	if err := fs.WriteAttr(
-		"SPC-3 Reservation: iSCSI Initiator: "+strandedInitiator+",i,0x00023d000004",
-		append(b.objPath(), "pr", "res_holder")...); err != nil {
+func removeSessionCount(t *testing.T, m *Manager) string {
+	t.Helper()
+	count := m.fs.Path(append(targetPath(strandedTargetIQN), "fabric_statistics", "iscsi_instance", "sessions")...)
+	if err := os.Remove(count); err != nil {
 		t.Fatal(err)
 	}
-
-	acl := filepath.Join(append([]string{root}, aclPath(strandedTargetIQN, 1, strandedInitiator)...)...)
-	if err := os.MkdirAll(acl, 0o755); err != nil {
-		t.Fatal(err)
-	}
-	// Truncated ISID: matches the regex, is not a 12-hex-digit identifier.
-	info := "InitiatorName: " + strandedInitiator + "\n" +
-		"LIO Session ID: 1   ISID: 0x00 02  TSIH: 1  SessionType: Normal\n"
-	if err := os.WriteFile(filepath.Join(acl, "info"), []byte(info), 0o644); err != nil {
-		t.Fatal(err)
-	}
-
-	cfg := Config{
-		Backstores: []Backstore{b},
-		Targets:    []Target{{IQN: strandedTargetIQN, TPGs: []TPG{{Tag: 1, Enable: true}}}},
-	}
-	if got := New(fs).StrandedReservations(cfg).Stranded; len(got) != 0 {
-		t.Errorf("a session id that failed to parse must not be compared, got %v", got)
-	}
+	return count
 }
 
-// TestMatchingSessionOnAnotherTPGIsNotReported: the same initiator can be
-// logged in through more than one TPG, and the registration belongs to a
-// specific one. Stopping at the first ACL compares the wrong session and
-// reports a strand that is not there.
-func TestMatchingSessionOnAnotherTPGIsNotReported(t *testing.T) {
-	root := t.TempDir()
-	b := testBackstore()
-	stageBackstoreDir(t, root, b)
-	fs := configfs.New(root)
-	if err := fs.WriteAttr(
-		"SPC-3 Reservation: iSCSI Initiator: "+strandedInitiator+",i,0x00023d000004",
-		append(b.objPath(), "pr", "res_holder")...); err != nil {
-		t.Fatal(err)
-	}
-
-	// TPG 1 carries a DIFFERENT session; TPG 2 carries the one the
-	// registration demands.
-	stageACL(t, root, strandedTargetIQN, 1, strandedInitiator, "00023d000007")
-	stageACL(t, root, strandedTargetIQN, 2, strandedInitiator, "00023d000004")
-
-	cfg := Config{
-		Backstores: []Backstore{b},
-		Targets: []Target{{IQN: strandedTargetIQN, TPGs: []TPG{
-			{Tag: 1, Enable: true},
-			{Tag: 2, Enable: true},
-		}}},
-	}
-	if got := New(fs).StrandedReservations(cfg).Stranded; len(got) != 0 {
-		t.Errorf("a live session on another TPG matches the registration, so nothing "+
-			"is stranded, got %v", got)
-	}
-}
-
-// TestNoHolderIsNotReported: no reservation, nothing to strand.
-func TestNoHolderIsNotReported(t *testing.T) {
-	cfg, fs := stageStranded(t, "", "00023d000007")
-	if got := New(fs).StrandedReservations(cfg).Stranded; len(got) != 0 {
-		t.Errorf("a backstore with no reservation cannot be stranded, got %v", got)
-	}
-}
-
-// TestMultipathHolderIsNotReportedStranded is the reported bug.
-//
-// An initiator with several concurrent sessions registers on ONE of them. The
-// kernel renders only the last-active session per ACL, and under multipath
-// that is routinely a different leg -- so the holder's identifier did not
-// match the one visible and every multipathed volume holding a reservation was
-// reported stranded, permanently, with remediation advice that would have
-// disturbed healthy fencing.
-//
-// The count is what settles it: four sessions live, one rendered, so the
-// mismatch is not evidence.
-func TestMultipathHolderIsNotReportedStranded(t *testing.T) {
-	cfg, fs := stageStranded(t, "00023d000003", "00023d000004")
-	// Four live sessions, of which the ACL attribute renders one.
-	stageSessionCount(t, fs.Root, strandedTargetIQN, 4)
-
-	rep := New(fs).StrandedReservations(cfg)
-	if len(rep.Stranded) != 0 {
-		t.Errorf("a multipathed holder must NOT be reported stranded: %v", rep.Stranded)
-	}
-	// Not silently dropped: an operator who stops seeing strand reports has to
-	// be able to find out that the detector cannot see one here.
-	if len(rep.Undecided) != 1 {
-		t.Fatalf("the blind spot must be reported, got %v", rep.Undecided)
-	}
-	u := rep.Undecided[0]
-	if u.LiveSessions != 4 || u.VisibleSessions != 1 {
-		t.Errorf("the report must carry both counts, got %+v", u)
-	}
-	if len(u.Backstores) != 1 {
-		t.Errorf("the affected backstore must be named, got %v", u.Backstores)
-	}
-	for _, want := range []string{"multipath", "DETECTOR is blind", strandedTargetIQN} {
-		if !strings.Contains(u.String(), want) {
-			t.Errorf("the report must explain itself, missing %q: %s", want, u.String())
-		}
-	}
-}
-
-// A single-session initiator is still decided, which is the case that keeps
-// genuine strand detection working -- and the case the live pr-isid suite
-// exercises against a real kernel.
-func TestSingleSessionStrandIsStillReported(t *testing.T) {
-	cfg, fs := stageStranded(t, "00023d000003", "00023d000004")
-	stageSessionCount(t, fs.Root, strandedTargetIQN, 1)
-
-	rep := New(fs).StrandedReservations(cfg)
-	if len(rep.Stranded) != 1 {
-		t.Fatalf("one session and a mismatch IS a strand: %+v", rep)
-	}
-	if len(rep.Undecided) != 0 {
-		t.Errorf("nothing is undecided when every session is accounted for: %v", rep.Undecided)
-	}
-}
-
-// An unreadable session count is undecidable, not a strand. Not knowing
-// whether the per-ACL view is complete is not the same as knowing that it is,
-// and claiming a strand on that basis is the guess this check exists to avoid.
-func TestUnreadableSessionCountIsUndecided(t *testing.T) {
-	cfg, fs := stageStranded(t, "00023d000003", "00023d000004")
-	if err := os.Remove(filepath.Join(fs.Root,
-		filepath.Join(append(targetPath(strandedTargetIQN),
-			"fabric_statistics", "iscsi_instance", "sessions")...))); err != nil {
-		t.Fatal(err)
-	}
-	rep := New(fs).StrandedReservations(cfg)
-	if len(rep.Stranded) != 0 {
-		t.Errorf("without the count there is no proof: %v", rep.Stranded)
-	}
-	if len(rep.Undecided) != 1 || rep.Undecided[0].LiveSessions != -1 {
-		t.Fatalf("it must say the count could not be read, got %+v", rep.Undecided)
-	}
-	if !strings.Contains(rep.Undecided[0].String(), "could not be read") {
-		t.Errorf("the reason must be stated: %s", rep.Undecided[0].String())
+// TestChangeDuringStrandCheck: the holder can log in again, or the reservation can
+// change hands, while the sessions are counted.
+func TestChangeDuringStrandCheck(t *testing.T) {
+	const active = "active, but nothing changed"
+	for name, change := range map[string]func(t *testing.T, b Backstore, fs *configfs.FS){
+		active: func(t *testing.T, _ Backstore, fs *configfs.FS) {
+			info := append(aclPath(strandedTargetIQN, 1, strandedInitiator), "info")
+			old, err := fs.ReadAttr(info...)
+			if err == nil {
+				err = stageAttr(fs, old+" 0x00000001   0x00000002", info...) // sequence numbers
+			}
+			if err != nil {
+				t.Error(err)
+			}
+		},
+		"session": func(t *testing.T, _ Backstore, fs *configfs.FS) {
+			stageACL(t, fs.Root, strandedTargetIQN, 1, strandedInitiator, "00023d000004")
+		},
+		"holder": func(t *testing.T, b Backstore, fs *configfs.FS) {
+			if err := stageAttr(fs, liveHolder(iqnB), append(b.objPath(), "pr", "res_holder")...); err != nil {
+				t.Error(err)
+			}
+		},
+		"holder's port": func(t *testing.T, b Backstore, fs *configfs.FS) {
+			stageHolderPort(t, fs, b, strandedTargetIQN, 2)
+		},
+	} {
+		t.Run(name, func(t *testing.T) {
+			cfg, m := stageStranded(t)
+			// A FIFO holds the reader at the session count until it is written.
+			count := removeSessionCount(t, m)
+			if err := syscall.Mkfifo(count, 0o644); err != nil {
+				t.Fatal(err)
+			}
+			done := make(chan struct{})
+			go func() {
+				defer close(done)
+				f, err := os.OpenFile(count, os.O_WRONLY, 0)
+				if err != nil {
+					t.Error(err)
+					return
+				}
+				defer f.Close()
+				change(t, cfg.Backstores[0], m.fs)
+				if _, err := f.WriteString("1\n"); err != nil {
+					t.Error(err)
+				}
+			}()
+			got := m.StrandedReservations(cfg)
+			<-done
+			if (len(got) == 1) != (name == active) {
+				t.Errorf("reported %v", got)
+			}
+		})
 	}
 }

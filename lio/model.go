@@ -2,10 +2,8 @@ package lio
 
 import "net/netip"
 
-// The object model mirrors the kernel LIO configfs hierarchy. Each
-// struct holds only the properties needed to describe kernel state; no
-// appliance concepts (volumes, snapshots, databases, allocation policy)
-// appear here.
+// The object model mirrors the kernel's LIO configfs hierarchy. Each struct
+// holds only what describes kernel state.
 
 // DefaultPortalPort is the standard iSCSI portal port.
 const DefaultPortalPort = 3260
@@ -20,48 +18,30 @@ const (
 	IBlock BackstoreType = "iblock"
 )
 
-// Backstore is a core storage object under core/<plugin>_<hba>/<name>.
-//
-// The library does not create the backing file/device (that is an
-// appliance responsibility); it only wires an existing path into the
-// kernel.
+// Backstore is a core storage object, core/<plugin>_<hba>/<name>. Its backing
+// file or device must already exist.
 type Backstore struct {
 	Type BackstoreType `json:"type"`
-	// HBA is the host-bus-adapter index, forming the directory
-	// core/<plugin>_<HBA>. It is part of a backstore's identity (two
-	// objects with the same name under different HBAs are distinct). The
-	// kernel permits multiple storage objects to share one HBA directory;
-	// the appliance nonetheless assigns a distinct HBA per backstore so
-	// each can be torn down (and its HBA dir reclaimed) independently.
+	// HBA is the host bus adapter index of the directory core/<plugin>_<HBA>,
+	// and part of a backstore's identity: the same name under two HBAs is two
+	// objects. Several backstores may share one.
 	HBA int `json:"hba"`
 	// Name is the storage object name (directory under the HBA).
 	Name string `json:"name"`
 	// Dev is the backing file (fileio) or block device (iblock) path.
 	Dev string `json:"dev"`
-	// BufferedIO selects the fileio backend's buffered mode: the backing file
-	// is opened WITHOUT O_DSYNC, so writes land in the page cache and are
-	// acknowledged before they reach stable storage.
+	// BufferedIO opens the backing file of a fileio backstore without O_DSYNC,
+	// so that writes are acknowledged from the page cache, before they are on
+	// stable storage. It is fixed when the object is created, and only
+	// replacing the backstore changes it.
 	//
-	// CREATE-TIME ONLY. It is part of the control string, which the kernel
-	// consumes when the object is configured; there is no attribute to change
-	// it afterwards, so switching modes means destroying and recreating the
-	// backstore (and therefore unexporting the volume).
-	//
-	// The kernel couples this to the advertised write cache: setting
-	// fd_buffered_io=1 also sets attrib/emulate_write_cache=1, and the info
-	// line reads "Mode: Buffered-WCE".
-	//
-	// The coupling is create-time only. MEASURED on Azure Linux 3.0, kernel
-	// 6.6.144.1: emulate_write_cache can afterwards be forced back to 0 while
-	// the file is still open without O_DSYNC -- buffering in volatile page
-	// cache while telling the initiator there is no cache to flush. That
-	// combination loses acknowledged writes on power loss and gives the
-	// consumer no way to protect itself. The info line does NOT follow: it
-	// stays "Buffered-WCE", because the kernel renders it from fbd_flags
-	// alone and never consults the attribute (linux v6.6
-	// drivers/target/target_core_file.c:963-966). That makes the info line
-	// the authoritative reading of the backing mode, and reconcile uses it to
-	// keep the attribute honest -- see applyCtx.constrainWriteCache.
+	// The kernel then sets attrib/emulate_write_cache to 1, but lets it be set
+	// back to 0 later: MEASURED on Azure Linux 3.0, kernel 6.6.144.1. Such a
+	// device loses acknowledged writes at a power cut, and its initiators can't
+	// know to flush them. The info line keeps showing the real mode, as it
+	// doesn't come from the attribute (linux v6.6
+	// drivers/target/target_core_file.c, fd_show_configfs_dev_params), so a
+	// pass corrects the attribute by it.
 	BufferedIO bool `json:"buffered_io,omitempty"`
 
 	// Size is the device size in bytes. For fileio, if zero the size of
@@ -70,11 +50,10 @@ type Backstore struct {
 	// WWN is the T10 vpd_unit_serial written to wwn/vpd_unit_serial — the
 	// device's stable serial, NOT the initiator-visible NAA WWID (which the
 	// kernel derives from it: 0x6001405<wwn> zero-padded, and is read-only).
-	// If empty on create the kernel assigns one; discovery reports the
-	// assigned value (stripping the "T10 ... :" read-back prefix). It is
-	// preserved across save/restore so a volume keeps a stable identity
-	// across reboots. When set it must be 16 lowercase hex digits (the
-	// width that fits LIO's NAA designator).
+	// It must be 16 lowercase hex digits (the width that fits LIO's NAA
+	// designator) and unique among backstores: initiators take devices with
+	// equal serials, or none, for paths to one device. Discovery reports the
+	// live value without its "T10 ... :" prefix, empty if it was never set.
 	WWN string `json:"wwn,omitempty"`
 	// VendorID, ProductID and Revision are the SCSI inquiry identity
 	// strings (wwn/vendor_id, wwn/product_id, wwn/revision). Empty means
@@ -83,41 +62,24 @@ type Backstore struct {
 	VendorID  string `json:"vendor_id,omitempty"`
 	ProductID string `json:"product_id,omitempty"`
 	Revision  string `json:"revision,omitempty"`
-	// Attributes are storage-object attrib/* values to enforce (e.g.
-	// block_size). Only listed keys are managed. They are written after
-	// enable but before the backstore is LUN-mapped (block_size is reset
-	// to the device default if written before enable, and is immutable
-	// once exported).
+	// Attributes are the attrib/* values to enforce, such as block_size. Only
+	// listed keys are managed. They are written after the backstore is enabled,
+	// which resets block_size, and before it is exported, after which some
+	// can't change.
+	//
+	// Set force_pr_aptpl to 1 for a device whose reservations must survive a
+	// restart. Otherwise one REGISTER without the APTPL bit, from any
+	// initiator, erases the saved reservation and registrations of all of them,
+	// and a fenced initiator can write after the restart (linux v6.6
+	// drivers/target/target_core_pr.c, core_scsi3_update_and_write_aptpl).
 	Attributes map[string]string `json:"attributes,omitempty"`
 }
 
 // Portal is a TPG network portal (np/<ip>:<port>).
 type Portal struct {
-	// IP is the bind address. netip.Addr rather than a string so the address
-	// is a value with one canonical form, not text with many: fd00::1,
-	// fd00:0:0:0:0:0:0:1 and FD00::1 compare EQUAL here, where as strings
-	// they did not and the kernel was handed the same endpoint twice.
-	//
-	// It also removes the family questions from every caller. Rendering
-	// (including the brackets IPv6 needs) is netip.AddrPort's job, and
-	// "is this a wildcard" is Addr.IsUnspecified() rather than a comparison
-	// against two literals.
+	// IP is the bind address. It must not have a zone.
 	IP netip.Addr `json:"ip"`
-	// Port is this portal's TCP port. Per-portal, not shared: iSCSI defines a
-	// portal as an endpoint, and RFC 3720 renders a TargetAddress as
-	// <address>[:<port>],<portal-group-tag> -- the port belongs to the portal
-	// while the TAG is what groups them. SendTargets reports "10.0.0.1:3260,1"
-	// per portal and the kernel names each np/<ip>:<port> accordingly.
-	//
-	// Zero means DefaultPortalPort.
-	//
-	// uint16, matching what a TCP port IS. As an int it could hold a value no
-	// port can take, and String and key narrowed it with an unchecked
-	// conversion -- so Port: 68796 rendered as ":3260", not a visible error
-	// but THE DEFAULT PORT, and the identity used by every create and prune
-	// agreed with it. The type now makes that unrepresentable, which is the
-	// same reasoning that moved IP to netip.Addr: the value has one canonical
-	// form rather than many spellings.
+	// Port is the TCP port. Zero means DefaultPortalPort.
 	Port uint16 `json:"port,omitempty"`
 }
 
@@ -129,6 +91,12 @@ type LUN struct {
 }
 
 // MappedLUN maps a TPG LUN into an ACL (acls/<iqn>/lun_<index>).
+//
+// If an ACL maps one backstore twice, removing either mapping ends the SCSI-3
+// registrations made through both, and a reservation held through either, except
+// that an All Registrants one passes to another registrant, if there is one (linux
+// v6.6 drivers/target/target_core_pr.c, core_scsi3_free_pr_reg_from_nacl and
+// __core_scsi3_complete_pro_release).
 type MappedLUN struct {
 	Index        int  `json:"index"`                   // mapped LUN number seen by the initiator
 	TPGLUN       int  `json:"tpg_lun"`                 // the TPG LUN index it points at

@@ -4,14 +4,28 @@ import (
 	"errors"
 	"os"
 	"path/filepath"
+	"reflect"
+	"strings"
 	"testing"
 
 	"github.com/cwedgwood/glitr/lio/configfs"
 )
 
+// Saved reservations live under db_root, so it must be the exact directory.
+func TestDBRootKeepsWhitespace(t *testing.T) {
+	m := m0(t.TempDir())
+	const want = "/srv/target "
+	if err := stageAttr(m.fs, want, "dbroot"); err != nil {
+		t.Fatal(err)
+	}
+	if got, err := m.DBRoot(); err != nil || got != want {
+		t.Errorf("DBRoot = %q, %v; want %q", got, err, want)
+	}
+}
+
 func TestValidate(t *testing.T) {
 	base := Config{
-		Backstores: []Backstore{{Type: FileIO, Name: "d0", Dev: "/tmp/d0.img"}},
+		Backstores: []Backstore{{Type: FileIO, Name: "d0", Dev: "/tmp/d0.img", WWN: testWWN}},
 		Targets: []Target{{IQN: "iqn.2026-01.dev.glitr:t", TPGs: []TPG{{
 			Tag:  1,
 			LUNs: []LUN{{Index: 0, Backstore: "d0"}},
@@ -31,9 +45,26 @@ func TestValidate(t *testing.T) {
 		{"bad-iqn", func(c *Config) { c.Targets[0].IQN = "bogus" }, KindInvalidSpec},
 		{"lun-missing-backstore", func(c *Config) { c.Targets[0].TPGs[0].LUNs[0].Backstore = "nope" }, KindDependency},
 		{"dup-backstore", func(c *Config) { c.Backstores = append(c.Backstores, c.Backstores[0]) }, KindInvalidSpec},
+		{"dup-wwn", func(c *Config) {
+			c.Backstores[0].WWN = "1234567890abcdef"
+			c.Backstores = append(c.Backstores, Backstore{Type: FileIO, Name: "d1", Dev: "/tmp/d1.img", WWN: "1234567890abcdef"})
+		}, KindInvalidSpec},
 		{"mapped-missing-lun", func(c *Config) { c.Targets[0].TPGs[0].ACLs[0].MappedLUNs[0].TPGLUN = 9 }, KindDependency},
 		{"bad-type", func(c *Config) { c.Backstores[0].Type = "bogus" }, KindInvalidSpec},
+		{"buffered-without-write-cache", func(c *Config) {
+			c.Backstores[0].BufferedIO = true
+			c.Backstores[0].Attributes = map[string]string{"emulate_write_cache": "0"}
+		}, KindInvalidSpec},
+		{"dev-comma", func(c *Config) { c.Backstores[0].Dev = "/d/a,fd_dev_size=1" }, KindInvalidSpec},
+		{"dev-newline", func(c *Config) { c.Backstores[0].Dev = "/d/a\nb" }, KindInvalidSpec},
+		{"dev-too-long", func(c *Config) { c.Backstores[0].Dev = "/" + strings.Repeat("a", 255) }, KindInvalidSpec},
+		{"iblock-dev-too-long", func(c *Config) {
+			c.Backstores[0].Type = IBlock
+			c.Backstores[0].Dev = "/" + strings.Repeat("a", 510)
+		}, KindInvalidSpec},
 		{"bad-tag", func(c *Config) { c.Targets[0].TPGs[0].Tag = 0 }, KindInvalidSpec},
+		{"tag-over-16-bits", func(c *Config) { c.Targets[0].TPGs[0].Tag = 65536 }, KindInvalidSpec},
+		{"zoned-portal", func(c *Config) { c.Targets[0].TPGs[0].Portals = []Portal{{IP: mustAddr("fe80::1%eth0")}} }, KindInvalidSpec},
 		{"dup-target-iqn", func(c *Config) { c.Targets = append(c.Targets, c.Targets[0]) }, KindInvalidSpec},
 		{"dup-tpg-tag", func(c *Config) { c.Targets[0].TPGs = append(c.Targets[0].TPGs, c.Targets[0].TPGs[0]) }, KindInvalidSpec},
 		{"dup-acl-iqn", func(c *Config) {
@@ -154,6 +185,77 @@ func TestDiscoverFakeTree(t *testing.T) {
 	}
 }
 
+// iblock prints no size or mode in its info line.
+func TestDiscoverIBlock(t *testing.T) {
+	root := t.TempDir()
+	want := Backstore{Type: IBlock, HBA: 2, Name: "disk0", Dev: "/dev/sdb", WWN: testWWN}
+	stageBackstoreDir(t, root, want)
+	fs := configfs.New(root)
+	for attr, val := range map[string]string{
+		"udev_path": want.Dev,
+		"info": "Status: ACTIVATED  Max Queue Depth: 128  SectorSize: 512  HwMaxSectors: 2560\n" +
+			"        iBlock device: sdb  UDEV PATH: /dev/sdb  readonly: 0\n" +
+			"        Major: 8 Minor: 16  CLAIMED: IBLOCK",
+	} {
+		if err := stageAttr(fs, val, append(want.objPath(), attr)...); err != nil {
+			t.Fatal(err)
+		}
+	}
+	cfg, err := New(fs).Discover()
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(cfg.Backstores) != 1 || !reflect.DeepEqual(cfg.Backstores[0], want) {
+		t.Errorf("discovered %+v, want %+v", cfg.Backstores, want)
+	}
+
+	// A saved Backstore cannot say read-only, so restoring one would write.
+	info := append(want.objPath(), "info")
+	if err := stageAttr(fs, "Status: ACTIVATED  Max Queue Depth: 128  SectorSize: 512  HwMaxSectors: 2560\n"+
+		"        iBlock device: sdb  UDEV PATH: /dev/sdb  readonly: 1\n"+
+		"        Major: 8 Minor: 16  CLAIMED: IBLOCK", info...); err != nil {
+		t.Fatal(err)
+	}
+	if cfg, err := New(fs).Discover(); err == nil {
+		t.Errorf("discovered a read-only device as %+v, want an error", cfg.Backstores)
+	}
+
+	// Nor may a pass make it again, as it would for a new serial.
+	want.WWN = "fedcba9876543210"
+	if err := stageAttr(fs, "1", append(want.objPath(), "enable")...); err != nil {
+		t.Fatal(err)
+	}
+	const readonly = "a read-only iblock device is not supported"
+	_, err = New(fs).Apply(Config{Backstores: []Backstore{want}})
+	live, lerr := fs.Exists(want.objPath()...)
+	if err == nil || !strings.Contains(err.Error(), readonly) || !live || lerr != nil {
+		t.Errorf("apply = %v, object there %v, %v, want it refused and left", err, live, lerr)
+	}
+}
+
+// TestOtherHBANameIsAnError: the kernel takes a number spelled in another way, and
+// an object looked for under our spelling would not be found.
+func TestOtherHBANameIsAnError(t *testing.T) {
+	for hba, bad := range map[string]bool{
+		"fileio_01": true, "fileio_0x1": true, "iblock_01": true,
+		"fileio_1": false, "rd_mcp_1": false, "alua": false,
+	} {
+		root := t.TempDir()
+		if err := os.MkdirAll(filepath.Join(root, "core", hba), 0o755); err != nil {
+			t.Fatal(err)
+		}
+		m := New(configfs.New(root))
+		_, discover := m.Discover()
+		_, apply := m.Apply(Config{})
+		_, clear := m.Clear()
+		for pass, err := range map[string]error{"Discover": discover, "Apply": apply, "Clear": clear} {
+			if (err != nil) != bad || bad && !strings.Contains(err.Error(), "core/"+hba+":") {
+				t.Errorf("%s with %s = %v, want an error that names it: %v", pass, hba, err, bad)
+			}
+		}
+	}
+}
+
 // deepCopy makes an independent copy of a Config for mutation in tests.
 func deepCopy(c Config) Config {
 	out := c
@@ -179,23 +281,17 @@ func deepCopy(c Config) Config {
 	return out
 }
 
-// TestDiscoverAbsentTreeIsNotEmptyConfig pins the distinction between "the
-// LIO subsystem is not here" and "nothing is configured".
-//
-// Discovery treats an absent subdirectory as "none configured", which is
-// correct inside a live tree. Applied to a host where configfs is not mounted
-// or target_core_mod is not loaded, that rule reported an empty Config with
-// no error -- and a caller that persists what it discovers then wrote {} over
-// a good saved configuration and reported success, destroying the only record
-// that survives a reboot.
+// TestDiscoverAbsentTreeIsNotEmptyConfig: without a target tree (configfs not
+// mounted, or target_core_mod not loaded) nothing is known. An empty config
+// would say that nothing is configured.
 func TestDiscoverAbsentTreeIsNotEmptyConfig(t *testing.T) {
-	// A path that does not exist: the subsystem is absent.
+	// A path that does not exist.
 	m := New(configfs.New(filepath.Join(t.TempDir(), "no-such-tree")))
 	if _, err := m.Discover(); !errors.Is(err, ErrNoLIOTree) {
 		t.Fatalf("Discover on an absent tree = %v, want ErrNoLIOTree", err)
 	}
 
-	// A path that exists but is a file, not a directory: also not a tree.
+	// A file.
 	f := filepath.Join(t.TempDir(), "afile")
 	if err := os.WriteFile(f, nil, 0o644); err != nil {
 		t.Fatal(err)
@@ -204,8 +300,7 @@ func TestDiscoverAbsentTreeIsNotEmptyConfig(t *testing.T) {
 		t.Fatalf("Discover on a non-directory = %v, want ErrNoLIOTree", err)
 	}
 
-	// An empty tree that IS present is a legitimate empty Config, not an
-	// error -- a host with the modules loaded and nothing exported yet.
+	// An empty tree has an empty config.
 	empty := t.TempDir()
 	cfg, err := New(configfs.New(empty)).Discover()
 	if err != nil {

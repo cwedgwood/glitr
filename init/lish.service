@@ -10,8 +10,13 @@ Description=glitr LIO configuration (lish restore)
 Documentation=https://github.com/cwedgwood/glitr
 Requires=sys-kernel-config.mount
 After=sys-kernel-config.mount network.target
-# Mutual exclusion with the appliance daemon: one LIO writer per host.
+# Mutual exclusion with the appliance daemon: one LIO writer per host. After=
+# makes systemd finish stopping it before this starts.
 Conflicts=applianced.service
+After=applianced.service
+# Without a saved configuration nothing is restored, so do not become active:
+# stopping would then clear exports this unit did not make.
+ConditionPathExists=/etc/glitr/lio-config.json
 
 [Service]
 Type=oneshot

@@ -7,29 +7,12 @@ import (
 	"unicode"
 )
 
-// Names.
-//
-// A name is what callers use. It is unique within its kind, chosen by the
-// caller, and can be changed -- nothing keys off it, because identity is the
-// UUID and device identity is the WWN. That is the whole reason a rename is
-// safe: an initiator with the device mounted is looking at a WWN, and renaming
-// does not touch it.
-//
-// The rules below are deliberately narrow. A name ends up in a URL path, in
-// log lines, in an operator's shell, and in whatever the caller's own system
-// uses to correlate -- so the interesting question is not "what can we store"
-// but "what can we store that nothing downstream will misread".
-
-// maxNameLen bounds a name. Long enough for a Kubernetes PVC name with a
-// prefix (Trident and friends generate pvc-<uuid>, 40 characters), short
-// enough that a listing stays readable.
+// maxNameLen bounds a name, in bytes. CSI drivers generate names of 40 or more.
 const maxNameLen = 128
 
-// validName rejects a name the appliance will not store.
-//
-// Rejected rather than sanitised: a caller that sends a name it cannot get
-// back byte for byte will look up something that is not there, and will
-// conclude the object was lost. Silence is the failure mode to avoid here.
+// validName rejects a name that a URL path, a log line or a shell would change
+// or misread. It is not cleaned up instead: a caller would look for the name it
+// sent and find nothing.
 func validName(name string) error {
 	if name == "" {
 		return fmt.Errorf("name is required")
@@ -37,15 +20,10 @@ func validName(name string) error {
 	if len(name) > maxNameLen {
 		return fmt.Errorf("name is %d bytes, over the %d-byte limit", len(name), maxNameLen)
 	}
-	// No leading or trailing space: it does not survive a round trip through
-	// a shell or a URL, and two names differing only by it are indistinguishable
-	// to the operator who has to tell them apart.
 	if strings.TrimSpace(name) != name {
 		return fmt.Errorf("name %q has leading or trailing whitespace", name)
 	}
-	// "." and ".." are refused because a name appears in a URL path, and a
-	// caller that builds one by concatenation should not be able to walk out
-	// of the collection it meant to address.
+	// A client that builds a URL path from one would leave the collection.
 	if name == "." || name == ".." {
 		return fmt.Errorf("name %q is reserved", name)
 	}
@@ -62,7 +40,7 @@ func validName(name string) error {
 	return nil
 }
 
-// checkName validates a name and reports it as a client error.
+// checkName validates a requested name and reports it as a client error.
 func checkName(name string) error {
 	if err := validName(name); err != nil {
 		return statusErrCode(http.StatusBadRequest, CodeInvalidInput, "%s", err.Error())
@@ -70,10 +48,29 @@ func checkName(name string) error {
 	return nil
 }
 
+// checkNewName validates a name being given to something. One shaped like a
+// UUID could be the uuid a caller stored for something else, now or since
+// deleted. Older databases can hold such names, and they keep working.
+func checkNewName(name string) error {
+	if validUUID(name) {
+		return statusErrCode(http.StatusBadRequest, CodeInvalidInput,
+			"%q has the form of a uuid, so it cannot be a name", name)
+	}
+	return checkName(name)
+}
+
 // nameTaken reports that a name is already in use within its kind.
 func nameTaken(what, name string) error {
 	return statusErrCode(http.StatusConflict, CodeNameTaken,
 		"a %s named %q already exists", what, name)
+}
+
+// ambiguousRef reports a reference that is one thing's name and another's uuid.
+func ambiguousRef(what, ref, namedUUID, idName string) error {
+	return statusErrCode(http.StatusBadRequest, CodeInvalidInput,
+		"%q is both the name of %s %s and the uuid of %s %q; "+
+			"use the first one's uuid or the second one's name, and rename the first",
+		ref, what, namedUUID, what, idName)
 }
 
 // notFound reports that nothing answers to this name or uuid.

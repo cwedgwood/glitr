@@ -23,8 +23,9 @@ control plane built on top. Everything below drives `applianced`.
 - **root** on that host (for `modprobe`, `configfs`, `mkfs`, `systemctl`).
 - A **dedicated data disk** (e.g. `/dev/vdb`) for volume storage. Format it
   **XFS** (done for you by `setup-system`) — XFS reflink gives copy-on-write
-  snapshots. Without a dedicated reflink-capable disk the appliance still
-  serves volumes, but snapshots are disabled.
+  snapshots. Snapshots and clones need a filesystem that supports `FICLONE`,
+  whether or not it is a dedicated disk. On one that does not, the appliance
+  still serves volumes, but creating a snapshot fails.
 - A **second host or VM** to act as the iSCSI initiator for testing
   (`open-iscsi` on Debian, `iscsi-initiator-utils` on Azure Linux).
 - To build `applianced`: a **Go toolchain** (see `go.mod` for the version).
@@ -49,12 +50,12 @@ sudo install -m0755 applianced /usr/local/sbin/applianced
 sudo applianced preflight
 ```
 
-This makes **no changes**. It reports `OK` / `WARN` / `FATAL` for: running as
-root, distro detection, LIO kernel modules, `configfs`, the iSCSI fabric,
-conflicting `targetcli` units, whether the data root is XFS, and whether the
-ports are free. A fresh host is normally **`READY` with warnings** (the iSCSI
-fabric isn't created yet and the data root isn't XFS until you run
-`setup-system`). Fix any `FATAL` items before continuing.
+This makes **no changes**. It reports `OK` / `WARN` / `FATAL` for the LIO kernel
+modules, other services that manage LIO (`targetcli`'s units and
+`lish.service`), and the iSCSI and REST ports. A port in use is a `WARN`, because
+both are in use while `applianced` runs: then ask it with `preflight -runtime`
+instead. Fix any `FATAL` items before continuing. What `setup-system` checks or
+makes itself is not listed.
 
 ## 3. `setup-system` — prepare the host (idempotent)
 
@@ -68,19 +69,53 @@ sudo applianced setup-system -data-disk /dev/vdb -start
 What it does (all idempotent, safe to re-run):
 
 - loads the LIO modules and persists them via `/etc/modules-load.d`,
-- mounts `configfs` and creates `/var/target` + the iSCSI fabric group,
+- mounts `configfs`,
 - masks conflicting `targetcli` units (a no-op where they aren't installed),
 - installs `mkfs.xfs` if missing (`apt-get` on Debian, `tdnf` on Azure Linux),
-- formats the data disk **XFS**, mounts it at the storage root, and adds an
-  `/etc/fstab` entry,
+- formats a blank data disk **XFS** (a disk that is already XFS is kept as it
+  is), mounts it at the storage root, and adds an `/etc/fstab` entry if there is
+  none,
+- makes the directory the kernel saves reservations in (`pr` under the path in
+  `/sys/kernel/config/target/dbroot`) and has it written synchronously. If the
+  filesystem can't do that, it prints a warning: a crash can then undo the
+  latest reservation change,
 - installs the systemd unit (`/etc/systemd/system/applianced.service`),
 - with `-start`, runs `systemctl enable --now applianced`.
 
-Flags: `-data-disk <dev>` (optional — omit to prep without a dedicated disk, in
-which case **snapshots are disabled** because the storage root lands on a
-non-reflink filesystem), `-root <path>` (storage root, default `/var/lib/glitr`),
-`-force` (allow `mkfs` over an existing filesystem), `-start` (enable + start).
-If you omit `-start`, start it yourself: `sudo systemctl enable --now applianced`.
+It stops rather than guess when:
+
+- the data disk carries any signature other than XFS — a filesystem, a
+  partition table, or a RAID, LVM or LUKS member — or cannot be probed,
+- the storage root already holds files the new mount would hide, or another
+  device is mounted there,
+- `-root` differs from the storage root in `/etc/glitr/applianced.env`, or that
+  file isn't written the plain way: `GLITR_ARGS=` once, on one line, with no
+  backslash anywhere in the file and quotes only around the whole value,
+- the storage root isn't an absolute path of letters, digits, `.`, `_` and `-`,
+- the storage root is a bind mount of a directory on the data disk,
+- `/etc/fstab` has an entry for the storage root that names another filesystem,
+  as after replacing the disk, or that has no `nofail`, without which a missing
+  disk stops the host from booting. Replace it with the line in the message and
+  run setup again; the disk is formatted by then, and is kept,
+- a `targetcli` unit or `lish.service` is active. Stopping one removes its
+  exports, so save what you need, run `systemctl disable --now <unit>`, then run
+  setup again,
+- `lish.service` is enabled, even if it is not running: it would compete with
+  `applianced` at the next boot. Run `systemctl disable lish.service` first.
+
+Flags:
+
+- `-data-disk <dev>` — optional. Without it the storage root stays on whatever
+  filesystem already holds it, and snapshots work only if that one supports
+  `FICLONE`.
+- `-root <path>` — storage root, default `/var/lib/glitr`.
+- `-force` — format the data disk even if it holds something or cannot be
+  probed. **This destroys what is on it.** A disk that is already XFS is still
+  kept, if XFS is all that is found on it.
+- `-force-mount` — mount the data disk over a storage root that is not empty.
+  The files there are hidden, not deleted, until it is unmounted.
+- `-start` — enable and start the service. If you omit it, start it yourself:
+  `sudo systemctl enable --now applianced`.
 
 ## 4. Verify it's serving
 
@@ -90,7 +125,8 @@ curl -s 127.0.0.1:8080/v1/health        # -> {"status":"ok"}
 sudo applianced inspect                 # dumps the live LIO configuration
 ```
 
-`preflight -runtime` should print `RESULT: READY.` with `appliance-health` OK.
+`preflight -runtime` should print `RESULT: READY.` with `appliance-health` OK. A
+`warning` from the daemon shows as `WARN`, and `degraded` as `FATAL`.
 
 ### `/health` is not just liveness
 
@@ -99,9 +135,15 @@ only the status code:
 
 | `status` | HTTP | meaning |
 | --- | --- | --- |
-| `ok` | 200 | serving, nothing outstanding |
-| `warning` | 200 | serving, but **a reservation somebody relies on is not in effect** (`pr_unbound`) or its holder cannot release it (`pr_stranded`) |
-| `degraded` | 503 | the kernel tree and the database disagree; see `error` |
+| `ok` | 200 | serving, and the last check found nothing that rates a warning |
+| `warning` | 200 | serving, but something needs attention: **a saved reservation is not in effect, or one in effect was not saved and a restart would lose it, or the check could not tell which** (`pr_unbound`; the text says which), its holder cannot release it (`pr_stranded`), a volume is held offline over its reservation (`pr_held`; see [below](#a-volume-can-be-held-offline-over-its-reservation)), a volume is out of the kernel because a clear is running (`clear_in_progress`) or failed (`withheld_after_failed_clear`), or its backing file is gone (`storage_missing`) or shorter than recorded (`storage_truncated`) |
+| `degraded` | 503 | the last attempt to make the kernel match the database failed; see `error` |
+
+`ok` is not an all-clear. Some conditions are reported without changing the
+status, so look for their fields too: `attribute_drift` (the live device or
+target differs from what was asked for), `db_backup_failing`, and
+`quarantined_volume_dirs`. The reservation state is checked periodically, not
+per request; `pr_checked_at` says when.
 
 `warning` is deliberately still 200: the appliance is alive and serving, and a
 liveness probe that restarted it would interrupt the volumes that are fine
@@ -132,12 +174,34 @@ worth knowing:
 `-no-unmap` turns this off, for a backing filesystem that cannot punch holes.
 Volumes are still sparse; they just never shrink.
 
-### Unmapping a reservation holder releases its reservation
+### Replacing a backing file needs the target offline
+
+The kernel opens a volume's file when it exports the volume and keeps that file
+open. If you move another file into its place, initiators go on reading and
+writing the old one, and restarting `applianced` does not change that. To
+restore a volume's file from a backup:
+
+1. Log every initiator out, then stop `applianced`. The kernel is still
+   exporting every volume.
+2. Remove the exports with `lish clear`, run as root (`go build -o bin/lish
+   ./cmd/lish` builds it as `bin/lish`). This drops every reservation, and only
+   the saved ones come back.
+3. Put the new file at the same path, with the same size, and start
+   `applianced`.
+
+Detaching the volume's last host also closes the file, but it can release a
+reservation, as described next.
+
+### Unmapping a reservation holder can release its reservation
 
 `DELETE /v1/volumes/{name}/connections/{host}` for a host that holds a SCSI-3 reservation
-causes the kernel to release it — initiators that reservation was fencing can
-write immediately, and re-attaching does not restore it. The response carries a
-`warning` field saying so, and the daemon logs it.
+can make the kernel release it, and initiators it was fencing can then write
+immediately. The exception is an All Registrants reservation, which passes to
+another registrant if there is one. Attaching the host again does not bring back
+its registration or its reservation, then or after a restart: it has to register
+and reserve again. The appliance reads the reservation again after the change. The response's `warning` says `RELEASED` only if it saw
+the reservation go, and otherwise that the outcome is not known. The daemon logs
+the two as `pr.released` and `pr.release_unproven`.
 
 This is not refused, because an operator must be able to detach a host that may
 itself be dead. If the volume is still in use by a cluster, re-establish
@@ -145,9 +209,89 @@ fencing before allowing writes.
 
 `PUT`/`PATCH /v1/hosts/{name}/iqns` can do the same thing by a different route: an IQN
 that is removed loses its ACL, which is the same kernel path, so removing the
-IQN of a reservation holder releases the reservation. It carries the same
+IQN of a reservation holder can release the reservation. It carries the same
 `warning` field, on both the success and the failure response. Adding IQNs
 cannot release anything and never warns.
+
+### A volume can be held offline over its reservation
+
+The kernel forgets reservations when a volume leaves it, as at a reboot or when
+the last host is detached. The appliance loads the saved ones when it brings the
+volume up again, and gives the volume to its hosts only if the reservation is
+then in force. If it is not, or that cannot be told, **no host gets that
+volume**, since one that was fenced off could write to it. Other volumes are
+served as usual, and a volume already being served is never taken away.
+
+`pr_held` on `/health` names each such volume until it is released, even if its
+hosts are detached meanwhile, and says why: `was not restored`, or `could not tell
+whether` it was. A volume with no hosts is not checked until one is attached. The log has
+`pr.held` when it starts and `pr.hold_ended` when it ends, with how. The usual
+cause is a reservation holder that is not attached as it was, and that the
+appliance has no record of detaching.
+
+- **It comes back by itself** if its saved reservation or its hosts change so
+  that the reservation can be restored. Otherwise only a restart of the target
+  host or of `applianced` tries again, even if the cause was a read that failed
+  and would now work. Nothing is retried while `/health` says `degraded`.
+- **Attaching a host** is refused with `reservation_held` (409) and not
+  recorded, unless the host is the saved holder at its old LUN. That one is
+  recorded even if the reservation still does not come back.
+- **Detaching hosts does not end it**, and is not taken as an explanation after a
+  restart.
+- **Removing its saved reservation file does not end it** while `applianced`
+  runs. After a restart it does, with nothing to say a reservation was lost, so
+  don't: clear the reservation instead.
+- **To serve it without the reservation**, take a snapshot first, which works
+  while the volume is held:
+
+  ```sh
+  curl -sS -w '\n%{http_code}\n' -XPOST 127.0.0.1:8080/v1/snapshots \
+    -d '{"name":"db-1-held","source":"db-1"}'
+  ```
+
+  Go on only if that printed `201`. `200` means that a snapshot of that name was
+  already there and no new one was made. Make sure that no host the reservation
+  kept out can still write, then clear it:
+
+  ```sh
+  curl -sS -w '\n%{http_code}\n' -XPOST \
+    127.0.0.1:8080/v1/volumes/db-1/clear-reservation -d '{"confirm":"db-1"}'
+  ```
+
+`lish restore` leaves such a volume out too, says why and exits with an error.
+It keeps no record of detached hosts. **Do not run `lish save` over your saved
+configuration after that**: it saves what is in the kernel, without the volumes
+left out. To serve the volume anyway, remove `pr/aptpl_<wwn>` under the
+directory in `/sys/kernel/config/target/dbroot`, normally `/var/target`, and
+restore again. Before removing `pr/aptpl_<wwn>` by hand, take a snapshot or copy
+of the backing file, and make sure no host the reservation kept out can still
+write, as for a clear.
+
+`lish restore`, `lish apply` and `create` in the `lish` shell refuse if the `pr`
+directory is missing, because what holds it may not be mounted. On a new host,
+where no volume has had a reservation, `applianced setup-system` makes it.
+Without `applianced`, make it by hand, as root, with `target_core_mod` loaded:
+
+```sh
+mkdir -p "$(cat /sys/kernel/config/target/dbroot)/pr"
+```
+
+### Known gaps in reservations
+
+In these cases a host that should be fenced off may be able to write. The `pr`
+directory is the one under the path in `/sys/kernel/config/target/dbroot`,
+normally `/var/target`.
+
+| what can happen | on `/health`? | what to do |
+|---|---|---|
+| The filesystem of the `pr` directory has no synchronous flag (`chattr +S`), which the appliance sets because the kernel does not sync what it saves. After a crash or power cut the saved reservations can then be older than the last change. The same goes for a copy of the `pr` directory restored from a backup, on any filesystem. | no; the log has `pr.store_not_synchronous` at each start | keep the directory on ext4 or XFS. Otherwise read the keys and the reservation from a host (`sg_persist -k`, `-r`) before letting I/O resume |
+| The kernel cannot save a change, and may still report success to the host. The older saved copy applies after a reboot. | usually, as `pr_unbound`, but not after the reboot. Never if the first save failed | make the `pr` directory writable, then register a host again with APTPL set, before any restart |
+| A saved file is deleted while `applianced` is not running, or while the volume is held and `applianced` then restarts. Nothing is left to say that there was a reservation. | no | do not delete saved files; clear the reservation instead |
+| A host registers **or unregisters** without APTPL on a volume whose `force_pr_aptpl` is not set. The kernel then discards the saved copy for every host, so nothing is restored after a reboot. The appliance sets it on every volume, but it can't on one that is in use during an upgrade, until the reboot. `lish` sets it only if the configuration does. | `attribute_drift` names the volume | reboot as in [Upgrading](#8-upgrading), or set APTPL (`sg_persist --param-aptpl`) on every registration, including removals |
+| A volume's device in the kernel is replaced because it doesn't match the database, and a host registers on it between the check that nobody has and its removal. The window is very short. | no | read the keys from the host and register again |
+| `lish apply` or `lish restore` takes a volume away from several hosts at once, and the target stays up. A write that a fenced host sent just before can still land after the reservation ended (seen in 4 of 40 tries). `lish clear` and the appliance's detach are not affected. | no | stop I/O to the volume first |
+| With `lish`, a registered host is unmapped and mapped again, and has not registered since. A restore after a reboot registers it again. The appliance keeps a record of this and does not. | no | have the host unregister before it is unmapped |
+| A volume that is already being served has lost its reservation. It stays online. | `pr_unbound` | fence the hosts another way, then reserve again |
 
 ## 5. Create and export a volume (REST API)
 
@@ -167,6 +311,7 @@ Every path is served under `/v1`. Unversioned paths are not served; they answer
 | `PATCH /v1/volumes/{name}` | rename — body `{"name":"..."}` |
 | `DELETE /v1/volumes/{name}` | delete |
 | `POST /v1/volumes/{name}/resize` | grow |
+| `POST /v1/{volumes\|snapshots}/{name}/clear-reservation` | **drop every reservation and registration**, live and saved — body `{"confirm":"<its name>"}`; its hosts lose the device briefly |
 | `POST /v1/snapshots` | snapshot — body `{"name":"...","source":"<volume>"}` |
 | `GET /v1/snapshots`, `GET /v1/snapshots/{name}` | list / get |
 | `POST /v1/{volumes\|snapshots}/{name}/connections` | export — body `{"host":"...","lun":<n>}` |
@@ -182,15 +327,16 @@ Every path is served under `/v1`. Unversioned paths are not served; they answer
 ### Warnings ride on failures too
 
 `PUT`/`PATCH /v1/hosts/{name}/iqns` and `DELETE …/connections/{host}` can
-return a `warning` saying a SCSI-3 reservation was released — that fencing is
-**gone**, and re-attaching does not restore it.
+return a `warning` saying a SCSI-3 reservation was released, or that it could
+not be determined whether one was. Treat either as fencing **lost** until you
+have verified it.
 
 It is present on the **failure** response as well as the success one, and that
 is the case to handle. These operations commit before they reconcile, so the
-change can be durable when the error happens: the fence is already lost and the
-call still returned an error. **Retrying will not tell you again** — a repeated
-disconnect takes the idempotent path, succeeds, and says nothing. Read
-`warning` on every response, whatever the status.
+change can be durable when the error happens: the fence may already be lost
+although the call returned an error. **Retrying will not tell you again** — a
+repeated disconnect finishes the first one if it can, and carries no warning.
+Read `warning` on every response, whatever the status.
 
 ### The model
 
@@ -202,7 +348,8 @@ name does, so nothing breaks if you stored one.
 creating another with that name makes a *different* object with a different
 uuid and a different WWN. A name identifies what holds it now, never what held
 it before — so if you need to refer to something across a delete, keep its
-uuid.
+uuid. So that a kept uuid can never reach something else, a new name cannot
+have the form of one.
 
 **Provenance can outlive its subject.** A snapshot records the `source` it was
 made from, as a **uuid**, and you may delete that source: the snapshot's bytes
@@ -224,8 +371,10 @@ clone whose snapshot has been deleted. Two consequences worth planning for:
 and a snapshot may both be called `db-1` — they are different things, and
 asking for one never returns the other. Where a path does not say which kind it
 means, neither do we: `GET /v1/connections?object=db-1` is **refused** while
-that name is held by both, and `&object_kind=volume` resolves it. A uuid is
-never ambiguous. A *clone* is a volume created from a
+that name is held by both, and `&object_kind=volume` resolves it. A name may not
+be the uuid of another object or host. Databases from older versions can hold
+such a name, and a reference that fits both is refused with `invalid_input`. A
+*clone* is a volume created from a
 snapshot (`{"name":"...","source":"<snapshot>","source_kind":"snapshot"}`),
 which is a distinction the appliance can state rather than leave you to infer.
 
@@ -284,17 +433,20 @@ On the client host, make its `InitiatorName` match the IQN you registered, then:
 ```sh
 # Debian: sudo apt-get install -y open-iscsi
 # Azure Linux: sudo tdnf install -y iscsi-initiator-utils
-# Ask the appliance what it is called; do not assume a name.
-IQN=$(curl -s <APPLIANCE_IP>:8080/v1/target | python3 -c 'import json,sys; print(json.load(sys.stdin)["target_iqn"])')
-
+# Discovery prints the target's name; do not assume one.
 sudo iscsiadm -m discovery -t st -p <APPLIANCE_IP>
-sudo iscsiadm -m node -T "$IQN" -p <APPLIANCE_IP> --login
+sudo iscsiadm -m node -T <TARGET_IQN> -p <APPLIANCE_IP> --login
 lsblk    # the mapped volume appears as /dev/sdX with the volume's wwid
 ```
 
-Discovery reports the name too, so `iscsiadm -m discovery` alone is enough if
-you would rather read it off the output. **There is no fixed target IQN to
-hardcode** — see below.
+The appliance reports the same name as `target_iqn`; ask it on the appliance
+itself, because the REST API listens on loopback by default:
+
+```sh
+curl -s 127.0.0.1:8080/v1/target
+```
+
+**There is no fixed target IQN to hardcode** — see below.
 
 ## The appliance's name, and cloning one
 
@@ -343,6 +495,12 @@ somebody's data. Both take a new identity (add `-iqn` to choose it rather than
 derive it) and clear the recorded portals, since those describe the machine and
 a clone is on different hardware.
 
+Stopping the service does not stop the kernel serving what was exported, so
+`reinit` refuses while any volume is still live. A copy that has refused to
+start since it booted has none. Otherwise run `lish clear`, which removes every
+LIO target on the host, or `systemctl disable applianced` and reboot, then
+enable it again afterwards.
+
 This depends on the clone having a different `/etc/machine-id`. Preparing an
 image the usual way — truncating that file so systemd regenerates it at first
 boot — is what makes each copy detectable. A host with no machine ID at all
@@ -353,12 +511,51 @@ still works, but cannot have its clones detected and must be given `-iqn`.
 After `setup-system`, everything survives a reboot with **no manual steps**:
 `modules-load.d` reloads the LIO modules, `fstab` remounts the data disk, the
 systemd unit auto-starts `applianced`, and `applianced` recreates the (volatile,
-cleared-every-boot) `configfs` iSCSI fabric and **replays all volumes and
-exports from its on-disk database**. Verified on both Debian and Azure Linux.
+cleared-every-boot) `configfs` iSCSI fabric and **replays the volumes and
+exports in its on-disk database**, except a volume
+[held over its reservation](#a-volume-can-be-held-offline-over-its-reservation).
+Verified on both Debian and Azure Linux.
+
+SCSI-3 reservations survive too, if the directory the kernel saves them in
+does: `pr` under the path in `/sys/kernel/config/target/dbroot`, normally
+`/var/target`. It must be on
+persistent storage and mounted before `applianced` starts. The appliance puts
+an identifier in it, `glitr_store_id`, and **refuses to start** if that is
+missing or different later, since an empty directory would otherwise read as
+"nothing was reserved". It also refuses if its database has volumes but no
+record of that identifier, as before the first start of a version that keeps
+one, and the directory is missing. Mount or restore the directory. If it is gone
+for good and nothing relies on those reservations, make it, and clear the
+`pr_store` field in `appliance.json` if it is there.
+
+After an unclean stop, see also the
+[known gaps](#known-gaps-in-reservations).
 
 > The service is intentionally **not** ordered after `network-online.target`:
 > the daemon binds wildcard addresses (`0.0.0.0:3260` + the REST listener), so it
 > must not be held hostage to a NIC that never comes online.
+
+## 8. Upgrading
+
+**Reboot the target host with the upgrade.** Restarting only the daemon leaves
+the volumes in the kernel as the older build made them:
+
+- An older build that was interrupted while it brought a volume up leaves no
+  sign of it, so a volume that lacks its reservation passes for one in service.
+- `force_pr_aptpl`, which has every reservation saved, can't be set on a volume in
+  use. `/health` lists it under `attribute_drift` until the reboot.
+
+Older builds also did not record which hosts were detached on purpose, so a
+volume whose reservation holder was detached under one is held at its next
+reboot or first attach. To find such volumes while nothing depends on them:
+
+1. Check `/health` for `pr_unbound` and settle each entry: have a host register
+   with APTPL set and reserve again, or clear the reservation if nothing relies
+   on it. A volume with no host attached is not listed.
+2. Stop client I/O and let what is in flight finish.
+3. Stop `applianced`, replace the binary and reboot.
+4. Check `/health` for `pr_held` and `pr_unbound`, and settle what it names.
+5. Let I/O resume.
 
 ## Distro differences
 
@@ -399,9 +596,12 @@ Two notes that cost real time if you meet them cold:
 
 ## Troubleshooting
 
-- **`preflight` warns "data-fs … is not XFS" / snapshots don't work** — you ran
-  `setup-system` without `-data-disk`, so the storage root is on a non-reflink
-  filesystem. Re-run with `-data-disk <blank-dev>`.
+- **Snapshots don't work** — the storage root's filesystem probably does not
+  support `FICLONE`. Check it with `findmnt -T /var/lib/glitr`; XFS must also
+  show `reflink=1` in `xfs_info`. Moving to a data disk means moving the existing
+  data: with the service stopped, copy the storage root onto the new XFS
+  filesystem, then mount that at the storage root. Running `setup-system
+  -data-disk` over a storage root in use does not copy anything, and refuses.
 - **`applianced` won't start after reboot** — check `systemctl status applianced`
   and `journalctl -u applianced -b`. The unit is deliberately not tied to
   `network-online.target`; if you re-add that dependency, a NIC that never comes

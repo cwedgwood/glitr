@@ -12,6 +12,13 @@
 //
 // Mutating verbs take a host-wide advisory lock, so lish will refuse to write
 // the kernel LIO tree while another writer holds it.
+//
+// Nothing here creates a backstore while the directory where the kernel saves
+// reservations is missing, or makes that directory: what holds it may not be mounted,
+// and an empty one says that nothing was reserved. On a new host, where no volume had
+// a reservation, make it by hand, with target_core_mod loaded:
+//
+//	mkdir -p "$(cat /sys/kernel/config/target/dbroot)/pr"
 package main
 
 import (
@@ -28,14 +35,14 @@ import (
 )
 
 func main() {
-	if err := run(os.Args[1:]); err != nil {
+	if err := run(lio.New(configfs.Default()), os.Args[1:]); err != nil {
 		fmt.Fprintln(os.Stderr, "lish:", err)
 		os.Exit(1)
 	}
 }
 
-func run(args []string) error {
-	m := lio.New(configfs.Default())
+func run(m *lio.Manager, args []string) error {
+	m.SetSavedReservations(savedReservations(m))
 	lockPath := lish.DefaultLockPath
 	if v := os.Getenv("GLITR_LOCK"); v != "" {
 		lockPath = v
@@ -47,61 +54,44 @@ func run(args []string) error {
 	}
 
 	switch args[0] {
-	case "save":
-		// NO lock: save is Discover plus a write to a file OUTSIDE configfs,
-		// so it changes nothing the lock protects. It used to take it, which
-		// made backing up or inspecting the live configuration impossible
-		// while applianced was running -- exactly when an operator wants to --
-		// and reported "refusing to mutate" about an operation that mutates
-		// nothing. The interactive shell already treated save as read-only;
-		// only this dispatch disagreed.
-		//
-		// A shared lock is not the answer either: applianced holds the
-		// exclusive lock for its whole LIFETIME rather than per reconcile, so
-		// any shared acquisition would block until the daemon exited.
-		//
-		// The exposure this accepts is that a save concurrent with a reconcile
-		// can capture a tree mid-change. That is the same exposure every other
-		// read has -- discover, tree, ls, info, get and the appliance's own
-		// /health all read unlocked -- and a save that cannot run is strictly
-		// worse than one that might need repeating.
-		return guard(lock, args[0], func() error { return saveJSON(m, args[1:]) })
-	case "restore":
-		return guard(lock, args[0], func() error { return restoreJSON(m, args[1:]) })
-	case "clear":
-		return guard(lock, args[0], func() error {
-			rep, err := m.Clear()
-			if err != nil {
-				return err
-			}
-			fmt.Printf("cleared (%d changes)\n", len(rep.Changes))
-			return nil
-		})
+	case "discover", "apply", "validate":
+		if len(args) > 1 {
+			return fmt.Errorf("%s doesn't take %q", args[0], args[1:])
+		}
+	}
+	switch args[0] {
 	case "discover":
 		cfg, err := m.Discover()
 		if err != nil {
 			return err
 		}
 		return emitJSON(cfg)
-	case "tree", "ls", "info", "get":
-		// Read-only eyeballing verbs: `lish tree [path]`, `lish ls [path]`, ...
-		sh := lish.NewShell(m, os.Stdout, lock)
-		return sh.Exec(strings.Join(args, " "))
+	case "tree", "ls", "info", "get", "save", "restore", "clear":
+		return lish.NewShell(m, os.Stdout, lock).ExecArgs(args)
 	case "apply":
-		return guard(lock, args[0], func() error { return applyJSON(m) })
+		return applyJSON(m, lock)
 	case "validate":
-		var cfg lio.Config
-		if err := json.NewDecoder(os.Stdin).Decode(&cfg); err != nil {
-			return fmt.Errorf("decode stdin: %w", err)
-		}
-		if err := cfg.Validate(); err != nil {
-			return err
+		if _, err := saveconfig.Read(os.Stdin); err != nil {
+			return fmt.Errorf("stdin: %w", err)
 		}
 		fmt.Println("ok")
 		return nil
 	default:
 		// single-command mode: lish <path> <verb> [args...]
 		return oneShot(m, lock, args)
+	}
+}
+
+// savedReservations supplies what was reserved on a backstore that is about to be
+// created. Without it, a restore would let in an initiator that was fenced off. The
+// directory is looked up on use, as commands that create nothing need no LIO tree.
+func savedReservations(m *lio.Manager) func(lio.Backstore) (lio.SavedReservations, error) {
+	return func(b lio.Backstore) (lio.SavedReservations, error) {
+		dbRoot, err := m.DBRoot()
+		if err != nil {
+			return lio.SavedReservations{}, err
+		}
+		return lio.ReadSavedReservations(dbRoot, b.WWN)
 	}
 }
 
@@ -129,75 +119,30 @@ func repl(m *lio.Manager, lock *lish.Lock) error {
 // oneShot resolves a path, then runs one verb there: lish <path> <verb> ...
 func oneShot(m *lio.Manager, lock *lish.Lock, args []string) error {
 	sh := lish.NewShell(m, os.Stdout, lock)
-	path := args[0]
-	verb := "ls"
-	var rest []string
-	if len(args) > 1 {
-		verb = args[1]
-		rest = args[2:]
-	}
-	if err := sh.Exec("cd " + path); err != nil {
+	if err := sh.ExecArgs([]string{"cd", args[0]}); err != nil {
 		return err
 	}
-	return sh.Exec(strings.Join(append([]string{verb}, rest...), " "))
+	if len(args) == 1 {
+		return sh.Exec("ls")
+	}
+	return sh.ExecArgs(args[1:])
 }
 
-func withLock(l *lish.Lock, fn func() error) error {
-	if err := l.Acquire(); err != nil {
+func applyJSON(m *lio.Manager, lock *lish.Lock) error {
+	if err := lock.Acquire(); err != nil {
 		return err
 	}
-	defer l.Release()
-	return fn()
-}
-
-func saveJSON(m *lio.Manager, args []string) error {
-	path := saveconfig.DefaultPath
-	if len(args) > 0 {
-		path = args[0]
-	}
-	if err := saveconfig.Save(m, path); err != nil {
-		return err
-	}
-	fmt.Printf("saved to %s\n", path)
-	return nil
-}
-
-func restoreJSON(m *lio.Manager, args []string) error {
-	path := saveconfig.DefaultPath
-	if len(args) > 0 {
-		path = args[0]
-	}
-	rep, err := saveconfig.Restore(m, path)
+	defer lock.Release()
+	cfg, err := saveconfig.Read(os.Stdin)
 	if err != nil {
-		return err
-	}
-	fmt.Printf("restored from %s (%d changes)\n", path, len(rep.Changes))
-	return nil
-}
-
-func applyJSON(m *lio.Manager) error {
-	var cfg lio.Config
-	if err := json.NewDecoder(os.Stdin).Decode(&cfg); err != nil {
-		return fmt.Errorf("decode stdin: %w", err)
+		return fmt.Errorf("stdin: %w", err)
 	}
 	rep, err := m.Sync(cfg)
-	if err != nil {
-		return err
-	}
-	fmt.Printf("applied (%d changes)\n", len(rep.Changes))
-	return nil
+	return lish.PrintReport(os.Stdout, "applied", rep, err)
 }
 
 func emitJSON(v any) error {
 	enc := json.NewEncoder(os.Stdout)
 	enc.SetIndent("", "  ")
 	return enc.Encode(v)
-}
-
-// guard runs fn, holding the writer lock only if the verb mutates.
-func guard(lock *lish.Lock, verb string, fn func() error) error {
-	if lish.VerbMutates(verb) {
-		return withLock(lock, fn)
-	}
-	return fn()
 }

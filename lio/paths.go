@@ -23,43 +23,26 @@ func tpgPath(iqn string, tag int) []string {
 	return []string{"iscsi", iqn, "tpgt_" + itoa(tag)}
 }
 
+// tpgID names a TPG in changes, drift and errors.
+func tpgID(iqn string, tag int) string { return "tpg/" + iqn + "/tpgt_" + itoa(tag) }
+
 func portalPath(iqn string, tag int, p Portal) []string {
 	return append(tpgPath(iqn, tag), "np", p.String())
 }
 
-// String renders a portal as "<address>:<port>", bracketing the address when
-// its family requires it. This is both the configfs directory name and the
-// form an operator types, so there is one implementation rather than one per
-// caller -- there used to be four, each deciding for itself whether to add
-// brackets by looking for a colon.
+// String returns "<address>:<port>", which is the name of the portal's configfs
+// directory. An IPv6 address must be in brackets. MEASURED on Azure Linux 3.0,
+// kernel 6.6.144.1:
 //
-// IPv6 addresses MUST be bracketed. They contain colons themselves, so
-// "fd00::1:3260" is ambiguous, and the kernel refuses it -- MEASURED on Azure
-// Linux 3.0, kernel 6.6.144.1:
-//
-//	mkdir np/fd00::1:3260    -> EINVAL (Invalid argument)
-//	mkdir np/[fd00::1]:3260  -> accepted, reads back as [fd00::1]:3260
-//
-// netip.AddrPort.String() brackets exactly when the family requires it, so
-// nothing here decides anything about families.
+//	mkdir np/fd00::1:3260    EINVAL
+//	mkdir np/[fd00::1]:3260  accepted, and listed as [fd00::1]:3260
 func (p Portal) String() string {
-	return netip.AddrPortFrom(p.IP, p.port()).String()
+	return p.key().String()
 }
 
-// ParsePortal is the inverse of Portal.String: it turns "<address>[:<port>]"
-// -- a configfs np/ directory name, or something an operator typed -- back
-// into a Portal.
-//
-// A bare address yields Port 0, which the model already defines as
-// DefaultPortalPort. Reporting the absence rather than filling it in lets a
-// caller apply its own default (the appliance takes one from a flag) without
-// having to guess whether 3260 was written or assumed.
-//
-// netip accepts exactly what String produces, brackets included, so the round
-// trip needs no bracket-stripping or split-on-the-last-colon reasoning. Both
-// used to be written by hand, and getting the strip wrong meant every
-// reconcile saw the bracketed form as a portal it had not asked for alongside
-// the bare one it had -- creating the second and pruning the first, forever.
+// ParsePortal parses "<address>[:<port>]", with an IPv6 address in brackets if
+// it has a port. Without one, Port is 0, which means DefaultPortalPort. It
+// refuses an address with a zone, as the kernel does.
 func ParsePortal(name string) (Portal, bool) {
 	if ap, err := netip.ParseAddrPort(name); err == nil {
 		if ap.Addr().Zone() != "" {
@@ -67,10 +50,8 @@ func ParsePortal(name string) (Portal, bool) {
 		}
 		return Portal{IP: ap.Addr().Unmap(), Port: ap.Port()}, true
 	}
-	// A bare address, optionally bracketed. The brackets must BALANCE:
-	// trimming them off either end accepted "[fd00::1" as valid, and an
-	// address that reaches configfs through a typo binds successfully --
-	// IP_FREEBIND -- on something nobody can reach.
+	// A bare address, with or without brackets. They must balance: a mistyped
+	// address still binds, as the kernel doesn't check that the host has it.
 	bare := name
 	if len(bare) >= 2 && bare[0] == '[' && bare[len(bare)-1] == ']' {
 		bare = bare[1 : len(bare)-1]
@@ -79,24 +60,21 @@ func ParsePortal(name string) (Portal, bool) {
 	if err != nil {
 		return Portal{}, false
 	}
-	// A zone ("fe80::1%eth0") parses happily and then renders back into a
-	// configfs directory name the kernel rejects. Refusing it here means the
-	// failure is a parse error at the edge, with the offending text in hand,
-	// rather than a mkdir EINVAL several layers in.
 	if addr.Zone() != "" {
 		return Portal{}, false
 	}
 	return Portal{IP: addr.Unmap()}, true
 }
 
-// key is the canonical comparable identity of a portal: the address AND the
-// port with the default applied, so Port 0 and Port 3260 are one portal rather
-// than two. Used for the sets that decide what to create and what to prune,
-// where treating them as two meant creating one and pruning the other on every
-// pass.
+// key identifies a portal: port 0 is DefaultPortalPort, and an IPv4-mapped
+// address is its IPv4 form.
 func (p Portal) key() netip.AddrPort {
-	return netip.AddrPortFrom(p.IP, p.port())
+	return netip.AddrPortFrom(p.IP.Unmap(), p.port())
 }
+
+// wildcard reports whether p binds every address of its family, in whichever
+// spelling: ::ffff:0.0.0.0 is not itself IsUnspecified.
+func (p Portal) wildcard() bool { return p.IP.Unmap().IsUnspecified() }
 
 func lunPath(iqn string, tag, index int) []string {
 	return append(tpgPath(iqn, tag), "lun", "lun_"+itoa(index))

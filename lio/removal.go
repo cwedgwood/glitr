@@ -1,16 +1,75 @@
 package lio
 
-import "os"
+import (
+	"os"
+	"slices"
+)
 
-// Unexported removal helpers shared by removeTarget (iscsi.go), the
-// declarative prune (sync.go) and the replace-in-place path in the ensure*
-// functions. The library exposes no imperative per-object mutators — all
-// mutation goes through Apply / Sync / Remove.
+// Every helper here returns its errors: a LUN or mapped LUN that isn't removed
+// still gives an initiator access.
+
+// tpgRef identifies a TPG.
+type tpgRef struct {
+	iqn string
+	tag int
+}
+
+// closeWrites stops the writes through what is about to go: the ACLs and mapped
+// LUNs of rm, and tpgs. It comes before the first removal, for all of it, because
+// removing a reservation holder's mapping ends the reservation (linux v6.6
+// drivers/target/target_core_device.c, core_disable_device_list_for_node), and a
+// host that it kept out could write until its own mapping went. If the pass then
+// fails they stay stopped, until a later one wants the object.
 //
-// Every helper returns an error. Removal failures MUST propagate (not be
-// swallowed): a LUN or mapped LUN that silently fails to unmap would leave
-// an initiator seeing storage the control plane believes is gone. Callers
-// need to know so they can retry, escalate, or clean up.
+// Disabling a TPG ends its sessions and waits for their commands
+// (drivers/target/iscsi/iscsi_target.c, iscsit_release_sessions_for_tpg). In a TPG
+// that stays, a mapped LUN is made read-only. The kernel looks at that when a
+// command arrives (transport_lookup_cmd_lun), so a write that is already waiting
+// for its data can still land. Linking a LUN or a mapped LUN elsewhere also ends a
+// holder's reservation. Like removing only the holder, that is up to the caller.
+func (a *applyCtx) closeWrites(rm RemoveSet, tpgs []tpgRef) error {
+	// change writes to if the attribute is from. A mapped LUN that isn't linked is
+	// neither.
+	change := func(id, from, to string, attr []string) error {
+		cur, err := a.fs.ReadAttr(attr...)
+		if os.IsNotExist(err) || err == nil && cur != from {
+			return nil
+		}
+		if err == nil {
+			err = a.fs.WriteAttr(to, attr...)
+		}
+		if err != nil {
+			return errf(KindKernelRejected, "remove", id, err)
+		}
+		a.note(id + "=" + to)
+		return nil
+	}
+
+	for _, g := range tpgs {
+		if err := change(tpgID(g.iqn, g.tag)+" enable", "1", "0", append(tpgPath(g.iqn, g.tag), "enable")); err != nil {
+			return err
+		}
+	}
+	mapped := slices.Clone(rm.MappedLUNs)
+	for _, r := range rm.ACLs {
+		names, err := a.fs.ReadDir(aclPath(r.IQN, r.Tag, r.Initiator)...)
+		if err != nil && !notADir(err) {
+			return errf(KindConfigfs, "remove", "acl/"+r.IQN+"/"+r.Initiator, err)
+		}
+		for _, name := range names {
+			if idx, ok := parseLUN(name); ok {
+				mapped = append(mapped, MappedLUNRef{r.IQN, r.Tag, r.Initiator, idx})
+			}
+		}
+	}
+	for _, r := range mapped {
+		if err := change("mappedlun/"+r.Initiator+"/lun_"+itoa(r.Index)+" write_protect", "0", "1",
+			append(mappedLunPath(r.IQN, r.Tag, r.Initiator, r.Index), "write_protect")); err != nil {
+			return err
+		}
+	}
+	return nil
+}
 
 // removeLUN unlinks a LUN's backstore symlink and removes the LUN dir.
 func (a *applyCtx) removeLUN(iqn string, tag, index int) error {
@@ -36,11 +95,6 @@ func (a *applyCtx) removeMappedLUN(iqn string, tag int, initiator string, index 
 
 // removeACL removes an ACL's mapped LUNs then the ACL dir.
 func (a *applyCtx) removeACL(iqn string, tag int, initiator string) error {
-	// Absent is fine -- there is nothing to remove. UNREADABLE is not: the
-	// error used to be discarded, so the subsequent rmdir failed on the
-	// SYMPTOM (children present) with the CAUSE (the directory could not be
-	// listed) already thrown away. removeTPG's comment thirty lines below
-	// condemns exactly this and was fixed; this path was missed.
 	children, err := a.fs.ReadDir(aclPath(iqn, tag, initiator)...)
 	if err != nil && !os.IsNotExist(err) {
 		return errf(KindConfigfs, "list", "acl/"+initiator, err)
@@ -58,25 +112,28 @@ func (a *applyCtx) removeACL(iqn string, tag int, initiator string) error {
 	return nil
 }
 
-// removeTPG removes a TPG's portals, LUNs and ACLs then the TPG dir.
-//
-// It deliberately does NOT write enable=0 first. That was raised as a possible
-// omission, on the theory that an enabled TPG would refuse to be torn down.
-// MEASURED on Azure Linux 3.0, kernel 6.6.144.1-1.azl3: with enable reading
-// back 1, rmdir of the portal, the TPG and then the target all succeed, with
-// nothing logged. Adding the write would be a configfs round-trip per teardown
-// bought by nothing, so the absence is intentional rather than overlooked.
-//
-// Listing each child group used to be `if names, err := ReadDir(...); err ==
-// nil`, which skipped the whole group on ANY error. The kernel creates acls/,
-// lun/ and np/ with the TPG, so a read failure there is never routine -- it
-// means the group could not be enumerated, and silently declining to remove
-// children leaves the final rmdir to fail on a symptom (children present)
-// with the cause (the group was unreadable) already discarded.
+// removePortal removes a portal, if it is there.
+func (a *applyCtx) removePortal(iqn string, tag int, p Portal) error {
+	id := "portal/" + iqn + "/" + p.String()
+	name, err := a.portalName(iqn, tag, p)
+	if err != nil {
+		return errf(KindConfigfs, "prune", id, err)
+	}
+	if name == "" {
+		return nil
+	}
+	if err := a.fs.Rmdir(append(tpgPath(iqn, tag), "np", name)...); err != nil {
+		return errf(classifyRemove(err, KindBusy), "prune", id, err)
+	}
+	a.note("pruned " + id)
+	return nil
+}
+
+// removeTPG removes a TPG's ACLs, LUNs and portals, then the TPG. The kernel
+// would let it while the TPG is enabled, but see closeWrites.
 func (a *applyCtx) removeTPG(iqn string, tag int) error {
-	id := "tpg/" + iqn + "/tpgt_" + itoa(tag)
-	// children lists one of the TPG's child groups. Absent is ordinary and
-	// means "nothing to remove"; unreadable is reported.
+	id := tpgID(iqn, tag)
+	// children lists a child group. One that is absent has nothing to remove.
 	children := func(group string) ([]string, error) {
 		names, err := a.fs.ReadDir(append(tpgPath(iqn, tag), group)...)
 		if err != nil {
@@ -124,7 +181,7 @@ func (a *applyCtx) removeTPG(iqn string, tag int) error {
 		}
 	}
 	if err := a.fs.Rmdir(tpgPath(iqn, tag)...); err != nil {
-		return errf(classifyRemove(err, KindBusy), "remove", "tpg/"+iqn+"/tpgt_"+itoa(tag), err)
+		return errf(classifyRemove(err, KindBusy), "remove", tpgID(iqn, tag), err)
 	}
 	return nil
 }

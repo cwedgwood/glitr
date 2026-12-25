@@ -8,6 +8,8 @@ import (
 	"github.com/cwedgwood/glitr/applog"
 	"net/http"
 	"net/http/httptest"
+	"os"
+	"slices"
 	"strings"
 	"testing"
 
@@ -96,6 +98,7 @@ func TestPublishedClientMatchesTheWireFormat(t *testing.T) {
 		applianceclient.CodeLUNConflict != CodeLUNConflict ||
 		applianceclient.CodeLUNRequired != CodeLUNRequired ||
 		applianceclient.CodeNameTaken != CodeNameTaken ||
+		applianceclient.CodeMethodNotAllowed != CodeMethodNotAllowed ||
 		applianceclient.CodeResourceConnected != CodeResourceConnected {
 		t.Error("the client's error codes have drifted from the appliance's")
 	}
@@ -153,8 +156,8 @@ func TestPublishedClientMatchesTheWireFormat(t *testing.T) {
 	}
 
 	// Health decodes with a verdict.
-	if hl, err := cl.Health(ctx); err == nil && hl.Status == "" {
-		t.Error("health decoded with no status")
+	if hl, err := cl.Health(ctx); err != nil || hl.Status != "ok" {
+		t.Errorf("Health: %v %+v, want ok", err, hl)
 	}
 
 	// Delete frees the name, seen through the client.
@@ -221,7 +224,8 @@ func TestPublishedClientReadsCreatedAndTarget(t *testing.T) {
 // moment a caller needs them.
 func TestPublishedClientReadsADegradedHealthBody(t *testing.T) {
 	c := bareCoordinator(t)
-	c.healthErr = errors.New("reconcile failed: staged detail")
+	c.lastReconcileErr = errors.New("reconcile failed: staged detail")
+	c.publish(context.Background(), nil)
 	srv := httptest.NewServer(Handler(c))
 	defer srv.Close()
 
@@ -249,8 +253,9 @@ func TestPublishedClientReadsADegradedHealthBody(t *testing.T) {
 // either of them.
 func TestPublishedClientReadsTheFlagWarnings(t *testing.T) {
 	c := bareCoordinator(t)
-	c.portalFlagIgnored = "the -portals flag says X but the record says Y"
-	c.iqnFlagIgnored = "the -iqn flag says A but the recorded target IQN is B"
+	c.publish(context.Background(), func(h *Health) {
+		h.PortalFlagIgnored, h.IQNFlagIgnored = "the -portals flag says X but the record says Y", "the -iqn flag says A but the recorded target IQN is B"
+	})
 	srv := httptest.NewServer(Handler(c))
 	defer srv.Close()
 
@@ -305,13 +310,13 @@ func TestPublishedClientKeepsTheWarningOnAFailedDisconnect(t *testing.T) {
 	if !errors.As(err, &e) {
 		t.Fatalf("expected an appliance error, got %T: %v", err, err)
 	}
-	if !strings.Contains(e.Warning, "RELEASED") {
+	if !strings.Contains(e.Warning, "still shows iqn.x:holder") {
 		t.Errorf("the fencing warning did not survive to the client: %q", e.Warning)
 	}
-	if !strings.Contains(err.Error(), "RELEASED") {
+	if !strings.Contains(err.Error(), "still shows iqn.x:holder") {
 		t.Errorf("a caller that only logs err must still see it: %q", err.Error())
 	}
-	if !strings.Contains(resp.Warning, "RELEASED") {
+	if !strings.Contains(resp.Warning, "still shows iqn.x:holder") {
 		t.Errorf("the result is not zero just because the call failed: %+v", resp)
 	}
 }
@@ -418,5 +423,62 @@ func TestAccessLogSeesTheLeafRoute(t *testing.T) {
 	}
 	if !strings.Contains(route, "volumes") {
 		t.Errorf("route = %q, want the matched leaf pattern", route)
+	}
+}
+
+// TestObjectsHeldBackAtStartupAreAHealthWarning: the reconcile succeeds without
+// them, so no other signal reports a volume that is not exported.
+func TestObjectsHeldBackAtStartupAreAHealthWarning(t *testing.T) {
+	c, e := eventCoordinator(t)
+	ctx := context.Background()
+	for _, name := range []string{"gone", "short"} {
+		if _, _, err := c.Create(ctx, KindVolume, CreateRequest{Name: name, Size: MinVolumeSize}); err != nil {
+			t.Fatal(err)
+		}
+	}
+	if err := os.Remove(c.store.DiskPath(c.objectByName(KindVolume, "gone").UUID)); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Truncate(c.store.DiskPath(c.objectByName(KindVolume, "short").UUID), 512); err != nil {
+		t.Fatal(err)
+	}
+	if err := c.adoptStorage(true); err != nil {
+		t.Fatal(err)
+	}
+	srv := httptest.NewServer(Handler(c))
+	defer srv.Close()
+	cl, err := applianceclient.New(srv.URL)
+	if err != nil {
+		t.Fatal(err)
+	}
+	check := func(status string, missing, truncated []string) {
+		t.Helper()
+		h, err := cl.Health(ctx)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if h.Status != status || !slices.Equal(h.StorageMissing, missing) ||
+			!slices.Equal(h.StorageTruncated, truncated) {
+			t.Errorf("health = %q, missing %q, truncated %q; want %q, %q, %q", h.Status,
+				h.StorageMissing, h.StorageTruncated, status, missing, truncated)
+		}
+	}
+	c.publish(ctx, nil) // as the first reconcile does
+	e.buf.Reset()
+	check(healthWarning, []string{"gone"}, []string{"short"})
+
+	if _, err := c.Rename(ctx, KindVolume, "short", "renamed"); err != nil {
+		t.Fatal(err)
+	}
+	check(healthWarning, []string{"gone"}, []string{"renamed"})
+
+	for _, name := range []string{"gone", "renamed"} {
+		if err := c.Delete(ctx, KindVolume, name); err != nil {
+			t.Fatal(err)
+		}
+	}
+	check(healthOK, nil, nil)
+	if got := e.find(t, eventHealthChanged); len(got) != 2 {
+		t.Errorf("got %d health events, want one for each delete:\n%s", len(got), e.buf.String())
 	}
 }

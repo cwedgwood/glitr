@@ -2,97 +2,114 @@ package setup
 
 import (
 	"net"
+	"net/http"
+	"net/http/httptest"
 	"strings"
 	"testing"
 )
 
-// TestCheckPortAcceptsTheExpectedHolder pins the fix for `applianced
-// preflight` answering NOT READY, exit 1, on a healthy host that was serving
-// volumes at that moment: both of the appliance's ports are legitimately in
-// use once it is running, and the check reported that as FATAL.
-func TestCheckPortAcceptsTheExpectedHolder(t *testing.T) {
-	// A real listener, so the bind really fails with EADDRINUSE rather than
-	// the test asserting against a simulated error.
-	ln, err := net.Listen("tcp", "127.0.0.1:0")
-	if err != nil {
-		t.Fatal(err)
-	}
-	defer ln.Close()
-	addr := ln.Addr().String()
-
-	t.Run("identified holder passes", func(t *testing.T) {
-		var ok bool
-		var detail string
-		checkPort(func(_ string, pass bool, _ Severity, d string) { ok, detail = pass, d },
-			"port:test", addr, func() string { return "a running appliance" })
-		if !ok {
-			t.Errorf("a port held by the expected holder failed the check: %s", detail)
-		}
-		if !strings.Contains(detail, "a running appliance") {
-			t.Errorf("detail does not name the holder: %q", detail)
-		}
-	})
-
-	// The negative control. Without it this check could not fail, and a check
-	// that cannot fail is exactly what this commit is fixing.
-	t.Run("unidentified holder still fails", func(t *testing.T) {
-		var ok bool
-		var detail string
-		checkPort(func(_ string, pass bool, _ Severity, d string) { ok, detail = pass, d },
-			"port:test", addr, func() string { return "" })
-		if ok {
-			t.Errorf("a port held by an unknown process passed the check: %s", detail)
-		}
-		if !strings.Contains(detail, "not bindable") {
-			t.Errorf("detail does not explain the failure: %q", detail)
-		}
-	})
-
-	t.Run("nil probe still fails", func(t *testing.T) {
-		var ok bool
-		checkPort(func(_ string, pass bool, _ Severity, _ string) { ok = pass },
-			"port:test", addr, nil)
-		if ok {
-			t.Error("a held port passed with no holder probe at all")
-		}
-	})
-}
-
-// TestCheckPortFreePortPasses guards the ordinary pre-install case, where
-// nothing is listening and the probe must never be consulted.
-func TestCheckPortFreePortPasses(t *testing.T) {
+func TestCheckPort(t *testing.T) {
 	ln, err := net.Listen("tcp", "127.0.0.1:0")
 	if err != nil {
 		t.Fatal(err)
 	}
 	addr := ln.Addr().String()
-	ln.Close() // now free, and very unlikely to be retaken
-
-	var ok bool
-	var detail string
-	checkPort(func(_ string, pass bool, _ Severity, d string) { ok, detail = pass, d },
-		"port:test", addr, func() string {
-			t.Error("the holder probe was consulted for a port that was free")
-			return "wrong"
-		})
-	if !ok {
-		t.Errorf("a free port failed the check: %s", detail)
+	// Both ports are in use on a healthy host that is serving.
+	if status, detail := checkPort(addr); status != Warn || !strings.Contains(detail, "in use") {
+		t.Errorf("in use: %s %q", status, detail)
 	}
-	if !strings.Contains(detail, "is free") {
-		t.Errorf("detail = %q, want it to say the port is free", detail)
+	ln.Close()
+	if status, detail := checkPort(addr); status != OK {
+		t.Errorf("free: %s %q", status, detail)
+	}
+	for _, addr := range []string{"192.0.2.1:3260", "8080"} { // not this host's; no port
+		if status, detail := checkPort(addr); status != Fatal {
+			t.Errorf("%s: %s %q", addr, status, detail)
+		}
 	}
 }
 
-// TestCheckPortRejectsANonEADDRINUSEFailure pins that only "already in use"
-// takes the holder path. A bind refused for permission, or to an address this
-// host does not have, is a real fault and the probe must not excuse it.
-func TestCheckPortRejectsANonEADDRINUSEFailure(t *testing.T) {
-	var ok bool
-	var detail string
-	// An address no host has: bind fails with EADDRNOTAVAIL, not EADDRINUSE.
-	checkPort(func(_ string, pass bool, _ Severity, d string) { ok, detail = pass, d },
-		"port:test", "192.0.2.1:3260", func() string { return "a running appliance" })
-	if ok {
-		t.Errorf("a non-EADDRINUSE bind failure was excused by the holder probe: %s", detail)
+// TestCheckHealth: the appliance answers 200 while a reservation is not in
+// effect, and so does an unrelated web server on the port.
+func TestCheckHealth(t *testing.T) {
+	var code int
+	var body string
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.URL.Path != "/v1/health" {
+			t.Errorf("asked for %s", r.URL.Path)
+		}
+		w.WriteHeader(code)
+		w.Write([]byte(body))
+	}))
+	defer srv.Close()
+	_, port, err := net.SplitHostPort(srv.Listener.Addr().String())
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, tc := range []struct {
+		name   string
+		code   int
+		body   string
+		status Status
+		detail string
+	}{
+		{"ok", 200, `{"status":"ok"}`, OK, "HTTP 200"},
+		{"warning", 200, `{"status":"warning","pr_unbound":["v"]}`, Warn, "pr_unbound"},
+		{"degraded", 503, `{"status":"degraded","error":"x"}`, Fatal, `"error":"x"`},
+		{"not an appliance", 200, `<html>`, Fatal, "not as an appliance"},
+		{"no verdict", 200, `{}`, Fatal, "HTTP 200"},
+		{"unknown verdict", 200, `{"status":"fine"}`, Fatal, "fine"},
+		{"contradiction", 500, `{"status":"ok"}`, Fatal, "HTTP 500"},
+		{"trailing data", 200, `{"status":"ok"} {"status":"degraded"}`, Fatal, "not as an appliance"},
+	} {
+		code, body = tc.code, tc.body
+		status, detail := checkHealth("127.0.0.1:" + port)
+		if status != tc.status || !strings.Contains(detail, tc.detail) {
+			t.Errorf("%s: %s %q", tc.name, status, detail)
+		}
+	}
+	code, body = 200, `{"status":"ok"}`
+	for _, listen := range []string{":" + port, "0.0.0.0:" + port} {
+		if status, detail := checkHealth(listen); status != OK {
+			t.Errorf("%s: %s %q", listen, status, detail)
+		}
+	}
+	for _, listen := range []string{"", "8080"} {
+		if status, detail := checkHealth(listen); status != Fatal {
+			t.Errorf("%q: %s %q", listen, status, detail)
+		}
+	}
+	srv.Close()
+	if status, detail := checkHealth("127.0.0.1:" + port); status != Fatal {
+		t.Errorf("nothing there: %s %q", status, detail)
+	}
+
+	six, err := net.Listen("tcp6", "[::1]:0")
+	if err != nil {
+		t.Skipf("no IPv6 here: %v", err)
+	}
+	srv = &httptest.Server{Listener: six, Config: &http.Server{Handler: srv.Config.Handler}}
+	srv.Start()
+	defer srv.Close()
+	_, port, _ = net.SplitHostPort(six.Addr().String())
+	if status, detail := checkHealth("[::]:" + port); status != OK {
+		t.Errorf("wildcard on an IPv6-only listener: %s %q", status, detail)
+	}
+}
+
+func TestReport(t *testing.T) {
+	for _, tc := range []struct {
+		status Status
+		failed bool
+		result string
+	}{
+		{OK, false, "RESULT: READY."},
+		{Warn, false, "READY with 1 warning(s)"},
+		{Fatal, true, "NOT READY"},
+	} {
+		var b strings.Builder
+		if failed := (Report{{"a", OK, ""}, {"b", tc.status, ""}}).Fprint(&b); failed != tc.failed || !strings.Contains(b.String(), tc.result) {
+			t.Errorf("%s: failed=%v\n%s", tc.status, failed, b.String())
+		}
 	}
 }

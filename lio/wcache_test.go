@@ -9,10 +9,9 @@ import (
 	"github.com/cwedgwood/glitr/lio/configfs"
 )
 
-// stageLiveBackstore builds an already-created, already-enabled fileio
-// backstore whose info line reports the given backing mode, with
-// emulate_write_cache staged at the value the kernel would have set on
-// create. Reconcile therefore takes the already-enabled path.
+// stageLiveBackstore builds an enabled fileio backstore whose info line has the
+// given mode, with the emulate_write_cache that the kernel sets for it on
+// creation.
 func stageLiveBackstore(t *testing.T, mode string) (*configfs.FS, Backstore) {
 	t.Helper()
 	root := t.TempDir()
@@ -29,12 +28,14 @@ func stageLiveBackstore(t *testing.T, mode string) (*configfs.FS, Backstore) {
 		{b.Dev, "udev_path"},
 		{"TCM FILEIO ID: 0  File: " + b.Dev + "  Size: 1048576  Mode: " + mode + " Async: 0", "info"},
 	} {
-		if err := fs.WriteAttr(kv[0], append(b.objPath(), kv[1])...); err != nil {
+		if err := stageAttr(fs, kv[0], append(b.objPath(), kv[1])...); err != nil {
 			t.Fatal(err)
 		}
 	}
-	if err := fs.WriteAttr(wce, append(b.objPath(), "attrib", "emulate_write_cache")...); err != nil {
-		t.Fatal(err)
+	for k, v := range map[string]string{"emulate_write_cache": wce, "block_size": "512"} {
+		if err := stageAttr(fs, v, append(b.objPath(), "attrib", k)...); err != nil {
+			t.Fatal(err)
+		}
 	}
 	return fs, b
 }
@@ -48,41 +49,24 @@ func liveWCE(t *testing.T, fs *configfs.FS, b Backstore) string {
 	return v
 }
 
-// TestWriteCacheNeverLiesAboutBufferedBacking is the regression test for the
-// review's only unanimous finding, and the one that mattered most: reconcile
-// could construct the exact state the design claims is unrepresentable.
+// TestWriteCacheNeverLiesAboutBufferedBacking: whether fileio writes are
+// buffered is fixed when the backstore is created, while emulate_write_cache
+// can be written at any time. A buffered device that claims to have no cache
+// loses acknowledged writes, as the initiator then has no reason to flush.
 //
-// BufferedIO is create-time (it rides the control string); emulate_write_cache
-// is a mutable attribute rewritten on every pass. configfs is kernel memory
-// and survives a DAEMON restart -- only a reboot clears it. So:
-//
-//	applianced -write-back   ->  backstore opened without O_DSYNC, WCE=1
-//	drop the flag, restart   ->  reconcile writes WCE=0 onto that same object
-//
-// The device now acknowledges writes out of volatile page cache while telling
-// the initiator it has no cache to flush. A consumer that correctly issues
-// SYNCHRONIZE CACHE before its journal commit gets a no-op, and loses
-// acknowledged data on power loss with no way to have defended itself.
-//
-// MEASURED on Azure Linux 3.0, kernel 6.6.144.1: the kernel ACCEPTS that
-// write. emulate_write_cache_store carries no export_count guard, and refuses
-// only when transport->get_write_cache is defined -- which fileio does not
-// define.
-//
-// Negative control: reverting constrainWriteCache to return b.Attributes
-// unchanged fails this test on the "wrote 0" assertion.
+// Measured on Azure Linux 3.0, kernel 6.6.144.1: the kernel accepts that write.
+// emulate_write_cache_store refuses only if the backend has get_write_cache,
+// which fileio doesn't.
 func TestWriteCacheNeverLiesAboutBufferedBacking(t *testing.T) {
 	fs, b := stageLiveBackstore(t, "Buffered-WCE")
 
-	// Desired: write-through. This is the operator dropping -write-back and
-	// restarting the daemon against a still-buffered configfs tree.
+	// Desired: write-through, on a device created as buffered.
 	b.BufferedIO = false
 	b.Attributes = map[string]string{"emulate_write_cache": "0"}
 
 	rep, err := New(fs).Apply(Config{Backstores: []Backstore{b}})
 	if err != nil {
-		t.Fatalf("a mode mismatch must not be fatal -- it would crash-loop the daemon "+
-			"against a healthy tree, the failure mode four earlier fixes caused: %v", err)
+		t.Fatalf("a mode mismatch must not be fatal: %v", err)
 	}
 	if got := liveWCE(t, fs, b); got != "1" {
 		t.Errorf("emulate_write_cache = %q, want \"1\": the backing file is still open "+
@@ -104,14 +88,25 @@ func TestWriteCacheNeverLiesAboutBufferedBacking(t *testing.T) {
 	}
 }
 
-// TestWriteCacheNeverClaimsAbsentCache is the other direction: adding
-// -write-back and restarting against an O_DSYNC tree.
-//
-// It is not a data-loss bug -- the device really is write-through, which is
-// the safe end -- but it is the same lie inverted. Advertising a volatile
-// cache that does not exist invites the initiator to issue SYNCHRONIZE CACHE
-// commands that can only be no-ops, and reports a durability posture the
-// operator did not get. Both directions must be held to the live mode.
+// TestWriteCacheIsReportedAsItIs: a correction that didn't happen is not reported.
+func TestWriteCacheIsReportedAsItIs(t *testing.T) {
+	fs, b := stageLiveBackstore(t, "Buffered-WCE")
+	b.Attributes = map[string]string{"emulate_write_cache": "0"}
+	attr := append(b.objPath(), "attrib", "emulate_write_cache")
+	if err := stageAttr(fs, "0", attr...); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Chmod(fs.Path(attr...), 0o444); err != nil {
+		t.Fatal(err)
+	}
+	rep, err := New(fs).Apply(Config{Backstores: []Backstore{b}})
+	if err == nil || len(rep.Drift) != 1 || rep.Drift[0].Live != "0" {
+		t.Errorf("apply = %v, drift %v, want an error, and the value that is still there", err, rep.Drift)
+	}
+}
+
+// TestWriteCacheNeverClaimsAbsentCache is the other direction: a write-through
+// device must not claim a cache.
 func TestWriteCacheNeverClaimsAbsentCache(t *testing.T) {
 	fs, b := stageLiveBackstore(t, "O_DSYNC")
 
@@ -131,9 +126,8 @@ func TestWriteCacheNeverClaimsAbsentCache(t *testing.T) {
 	}
 }
 
-// TestWriteCacheAgreeingModeIsNotDrift guards the over-correction: when the
-// live mode already matches the request, this must be an ordinary converged
-// reconcile with no drift and no churn.
+// TestWriteCacheAgreeingModeIsNotDrift: nothing changes and nothing is reported
+// if the live mode is the desired one.
 func TestWriteCacheAgreeingModeIsNotDrift(t *testing.T) {
 	for _, tc := range []struct{ mode, wce string }{
 		{"O_DSYNC", "0"},
@@ -157,44 +151,9 @@ func TestWriteCacheAgreeingModeIsNotDrift(t *testing.T) {
 	}
 }
 
-// TestParseInfoModeKeepsTheHyphen is the regression test for a false
-// MEASUREMENT -- a class this project had not seen before.
-//
-// A probe extracted the mode with sed 's/.*Mode: \([A-Za-z_]*\).*/\1/p'. The
-// character class stops at the hyphen, so "Buffered-WCE" came back as
-// "Buffered". That artifact was then recorded in two code comments as an
-// observed kernel behaviour ("giving Mode: Buffered with WCE=0"), which the
-// kernel cannot in fact produce: fd_show_configfs_dev_params renders the field
-// from fbd_flags alone and emits only the two literals.
-//
-// Seven false-pass assertions have been found in this project's tests; this
-// was the first false measurement. The extraction is part of the measurement.
-func TestParseInfoModeKeepsTheHyphen(t *testing.T) {
-	const info = "Status: ACTIVATED  Max Queue Depth: 0  SectorSize: 512  " +
-		"File: /var/lib/glitr/x.img  Size: 134217728  Mode: Buffered-WCE Async: 0"
-	if got := parseInfoMode(info); got != "Buffered-WCE" {
-		t.Errorf("parseInfoMode = %q, want %q -- truncating at the hyphen is the "+
-			"mismeasurement that put a fiction in the source comments", got, "Buffered-WCE")
-	}
-	if got := parseInfoMode("File: /x  Size: 1  Mode: O_DSYNC Async: 0"); got != "O_DSYNC" {
-		t.Errorf("parseInfoMode = %q, want O_DSYNC", got)
-	}
-	if got := parseInfoMode("File: /x  Size: 1"); got != "" {
-		t.Errorf("parseInfoMode = %q, want empty for an absent mode", got)
-	}
-}
-
-// TestDiscoverRoundTripsWriteCacheState is the regression test for a
-// save/restore that silently changed a device's durability contract.
-//
-// discoveredBackstoreAttrs listed only {block_size, optimal_sectors}, and
-// BufferedIO was never recovered at all. So `lish saveconfig` on a write-back
-// appliance produced a config that restored every volume as write-through --
-// and CAPABILITIES.md claimed the round trip was byte-identical.
-//
-// Both halves have to come back, and from different places: the attribute
-// from attrib/, the backing mode from the info line, which is the only
-// observable for a create-time setting with no attribute of its own.
+// TestDiscoverRoundTripsWriteCacheState: the attribute is read from attrib/ and
+// the mode from the info line, the only place that shows it. A config without
+// them would make a write-back device write-through.
 func TestDiscoverRoundTripsWriteCacheState(t *testing.T) {
 	fs, b := stageLiveBackstore(t, "Buffered-WCE")
 
@@ -218,8 +177,7 @@ func TestDiscoverRoundTripsWriteCacheState(t *testing.T) {
 	}
 	_ = b
 
-	// The write-through case must round-trip too, and must NOT acquire a
-	// spurious BufferedIO.
+	// A write-through device must not come back as buffered.
 	fs2, _ := stageLiveBackstore(t, "O_DSYNC")
 	got2, err := discoverBackstores(fs2)
 	if err != nil {
@@ -233,59 +191,30 @@ func TestDiscoverRoundTripsWriteCacheState(t *testing.T) {
 	}
 }
 
-// TestUnknownModeIsNotReportedAsWriteThrough is the regression test for a
-// fuzz finding, and the direction is what makes it matter.
-//
-// parseInfoMode returned whatever token followed "Mode: ". constrainWriteCache
-// derives the live write-cache attribute as `"0" unless the mode is
-// Buffered-WCE`, so ANY unrecognised token -- a value a later kernel might
-// introduce -- was read as write-through. The library would then report that
-// an acknowledged write is on stable storage while the backing file was
-// opened without O_DSYNC.
-//
-// That is the one direction this must never fail in, and it is reachable
-// without any bug on our side: it needs only the kernel to change a string.
-func TestUnknownModeIsNotReportedAsWriteThrough(t *testing.T) {
-	for _, tc := range []struct {
-		name string
-		info string
-		want string
-	}{
-		{"the two the kernel emits", "TCM FILEIO ID: 0  File: /x  Size: 1  Mode: O_DSYNC  Async: 0", "O_DSYNC"},
-		{"buffered, hyphen intact", "TCM FILEIO ID: 0  File: /x  Size: 1  Mode: Buffered-WCE  Async: 0", "Buffered-WCE"},
-		{"a token a later kernel might use", "Mode: DirectIO  Async: 0", ""},
-		{"the fuzz finding", "Mode: 0", ""},
-		{"empty", "Mode: ", ""},
-		{"absent", "TCM FILEIO ID: 0  File: /x", ""},
-	} {
-		if got := parseInfoMode(tc.info); got != tc.want {
-			t.Errorf("%s: parseInfoMode(%q) = %q, want %q", tc.name, tc.info, got, tc.want)
-		}
+// A mode that cannot be determined supports neither claim about the cache, so
+// the live attribute stays as it is and the doubt is reported.
+func TestUnknownModeLeavesTheWriteCacheAlone(t *testing.T) {
+	fs, b := stageLiveBackstore(t, "DirectIO")
+	if err := stageAttr(fs, "1", append(b.objPath(), "attrib", "emulate_write_cache")...); err != nil {
+		t.Fatal(err)
 	}
+	b.Attributes = map[string]string{"emulate_write_cache": "0"}
 
-	// The consequence, not just the parse: an unknown mode must leave the
-	// managed attribute ALONE rather than asserting write-through.
-	a := &applyCtx{}
-	b := Backstore{Type: FileIO, Name: "v", Attributes: map[string]string{"emulate_write_cache": "1"}}
-	got := a.constrainWriteCache(b, "Mode: DirectIO")
-	if got["emulate_write_cache"] != "1" {
-		t.Errorf("an unreadable mode must not rewrite the desired value to %q -- "+
-			"that claims the device is write-through when it cannot be determined",
-			got["emulate_write_cache"])
+	rep, err := New(fs).Apply(Config{Backstores: []Backstore{b}})
+	if err != nil {
+		t.Fatal(err)
 	}
-	if len(a.drift) != 0 {
-		t.Errorf("an unknown mode must not be reported as drift: %v", a.drift)
+	if got := liveWCE(t, fs, b); got != "1" {
+		t.Errorf("emulate_write_cache = %q, want it left at \"1\"", got)
+	}
+	if len(rep.Drift) != 1 || rep.Drift[0].Err == nil {
+		t.Errorf("drift = %v, want one entry saying the mode is unknown", rep.Drift)
 	}
 }
 
-// TestDiscoverRefusesAnUninterpretableInfoLine: the fileio info line is the
-// ONLY place the backing mode can be recovered from, and it is kernel prose
-// with no compatibility promise.
-//
-// Unknown used to resolve to BufferedIO=false, which means O_DSYNC -- a claim
-// that every write reaches stable storage. Asserting that for a device whose
-// mode could not be determined claims a durability it may not have, and the
-// mode is create-time so no reconcile can correct it afterwards.
+// TestDiscoverRefusesAnUninterpretableInfoLine: only the info line shows the
+// mode, and its format can change between kernels. BufferedIO=false claims that
+// every write reaches stable storage, so it must not stand for "unknown".
 func TestDiscoverRefusesAnUninterpretableInfoLine(t *testing.T) {
 	stage := func(t *testing.T, info string) *Manager {
 		t.Helper()
@@ -322,8 +251,7 @@ func TestDiscoverRefusesAnUninterpretableInfoLine(t *testing.T) {
 		})
 	}
 
-	// Both real renderings must still work, or this would pass by refusing
-	// everything.
+	// Both lines that the kernel writes must still work.
 	for name, info := range map[string]string{
 		"o_dsync":  "Status: ACTIVATED  SectorSize: 512  Size: 1048576  Mode: O_DSYNC",
 		"buffered": "Status: ACTIVATED  SectorSize: 512  Size: 1048576  Mode: Buffered-WCE",

@@ -50,7 +50,7 @@ func TestEveryErrorCarriesACode(t *testing.T) {
 			http.StatusBadRequest, CodeInvalidInput,
 		},
 		"size not a multiple of 4096": {
-			http.MethodPost, "/volumes", `{"name":"odd","size":1048576+512}`,
+			http.MethodPost, "/volumes", `{"name":"odd","size":1049088}`,
 			http.StatusBadRequest, CodeInvalidInput,
 		},
 		"bad block size": {
@@ -61,9 +61,29 @@ func TestEveryErrorCarriesACode(t *testing.T) {
 			http.MethodPost, "/volumes", `{"size":1048576}`,
 			http.StatusBadRequest, CodeInvalidInput,
 		},
+		"a second value after the body": {
+			http.MethodPost, "/volumes", `{"name":"two","size":1048576}{"size":1}`,
+			http.StatusBadRequest, CodeInvalidInput,
+		},
+		"an initiator that is not an IQN": {
+			http.MethodPost, "/hosts", `{"name":"h","iqns":["naa.123"]}`,
+			http.StatusBadRequest, CodeInvalidInput,
+		},
+		"unknown source kind": {
+			http.MethodPost, "/snapshots", `{"name":"s","source":"taken","source_kind":"snapshots"}`,
+			http.StatusBadRequest, CodeInvalidInput,
+		},
 		"duplicate name, different shape": {
 			http.MethodPost, "/volumes", `{"name":"taken","size":1048576,"block_size":4096}`,
 			http.StatusConflict, CodeConfigurationMismatch,
+		},
+		"unknown endpoint": {
+			http.MethodGet, "/volume", "",
+			http.StatusNotFound, CodeNotFound,
+		},
+		"unknown method": {
+			http.MethodPut, "/volumes", "",
+			http.StatusMethodNotAllowed, CodeMethodNotAllowed,
 		},
 		"unversioned path": {
 			http.MethodGet, "", "",
@@ -85,10 +105,43 @@ func TestEveryErrorCarriesACode(t *testing.T) {
 			if body["error"] == "" {
 				t.Error("the human-readable message must still be there")
 			}
+			if name == "size not a multiple of 4096" && !strings.Contains(body["error"], "multiple of 4096") {
+				t.Errorf("refused for another reason: %s", body["error"])
+			}
+			if name == "an initiator that is not an IQN" && !strings.Contains(body["error"], "iqn.") {
+				t.Errorf("refused for another reason: %s", body["error"])
+			}
 			if body["code"] != tc.wantCode {
 				t.Errorf("code = %q, want %q", body["code"], tc.wantCode)
 			}
+			if allow := rec.Header().Get("Allow"); rec.Code == http.StatusMethodNotAllowed && allow != "GET, HEAD, POST" {
+				t.Errorf("Allow = %q, want the methods the path takes", allow)
+			}
 		})
+	}
+}
+
+// TestReplacingBindingsNeedsAnExplicitList: dropping a binding releases the
+// reservations it held, so only an explicit [] may drop them all.
+func TestReplacingBindingsNeedsAnExplicitList(t *testing.T) {
+	put := func(body string) (int, []string) {
+		c, _ := stageHolder(t, "iqn.x:holder")
+		rec := httptest.NewRecorder()
+		Handler(c).ServeHTTP(rec, httptest.NewRequest(http.MethodPut,
+			APIPrefix+"/hosts/holder/iqns", jsonBody(body)))
+		h, _ := c.GetHost("holder")
+		return rec.Code, h.Bindings.IQNs
+	}
+	for _, body := range []string{`{}`, `null`, `{"iqns":null}`, `{"iqn":["iqn.x:new"]}`} {
+		if code, iqns := put(body); code != http.StatusBadRequest || len(iqns) != 1 {
+			t.Errorf("PUT %s: status %d and bindings %v; want 400 and the binding kept",
+				body, code, iqns)
+		}
+	}
+	// The fixture has no kernel tree, so the reconcile fails after the commit;
+	// only the bindings are asserted.
+	if code, iqns := put(`{"iqns":[]}`); len(iqns) != 0 {
+		t.Errorf("an explicit [] must drop every binding: status %d, bindings %v", code, iqns)
 	}
 }
 

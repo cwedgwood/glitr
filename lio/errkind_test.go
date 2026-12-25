@@ -13,20 +13,15 @@ import (
 	"github.com/cwedgwood/glitr/lio/configfs"
 )
 
-// The Kind on a configfs failure used to be chosen statically per call site:
-// every mkdir in backstore.go said KindConfigfs, every mkdir in iscsi.go said
-// KindKernelRejected, and every removal said KindBusy. Those are claims about
-// WHY an operation failed, made before the failure happened, so each site was
-// wrong for half the errnos it could see. These tests pin the classification
-// to the errno.
+// The Kind of a configfs failure follows from its errno, not from the operation
+// that failed.
 
 func pathErr(errno syscall.Errno) error {
 	return &os.PathError{Op: "mkdir", Path: "/sys/kernel/config/target/x", Err: errno}
 }
 
 func TestClassifyCreateFollowsErrno(t *testing.T) {
-	// fallback is deliberately a Kind that no case returns, so a test that
-	// passes only because the fallback happens to match is impossible.
+	// No case returns this fallback, so none can pass by it.
 	const fallback = KindUnknown
 	cases := []struct {
 		errno syscall.Errno
@@ -74,10 +69,8 @@ func TestClassifyRemoveFollowsErrno(t *testing.T) {
 	}
 }
 
-// TestClassifyFallsBackOnUnrecognisedErrno: an errno the classifier does not
-// model must keep the call site's own guess rather than being flattened. If
-// this ever returns KindUnknown, callers lose information the old static
-// scheme did give them.
+// TestClassifyFallsBackOnUnrecognisedErrno: for an errno it doesn't know, the
+// caller's own Kind stays.
 func TestClassifyFallsBackOnUnrecognisedErrno(t *testing.T) {
 	if got := classifyCreate(pathErr(syscall.EIO), KindKernelRejected); got != KindKernelRejected {
 		t.Errorf("unrecognised create errno must keep the call site's fallback, got %v", got)
@@ -87,8 +80,8 @@ func TestClassifyFallsBackOnUnrecognisedErrno(t *testing.T) {
 	}
 }
 
-// TestClassifyIgnoresNonErrnoErrors: errors.Is must not match something that
-// merely stringifies similarly.
+// TestClassifyIgnoresNonErrnoErrors: an error that only reads like an errno is
+// not one.
 func TestClassifyIgnoresNonErrnoErrors(t *testing.T) {
 	plain := os.ErrClosed
 	if got := classifyCreate(plain, KindConfigfs); got != KindConfigfs {
@@ -96,25 +89,15 @@ func TestClassifyIgnoresNonErrnoErrors(t *testing.T) {
 	}
 }
 
-// TestCreateKindIsClassifiedEndToEnd drives a REAL errno through the real
-// apply path rather than calling the classifier directly, so it also proves
-// the call sites were rewired and that the errno survives configfs's
-// wrapping. An unwritable parent makes the kernel-side mkdir fail EACCES.
-//
-// Negative control: before this change the same failure through iscsi.go
-// reported KindKernelRejected -- "the kernel refused this" -- about a
-// directory the kernel never saw.
+// TestCreateKindIsClassifiedEndToEnd: the errno must survive the wrapping by
+// configfs. A parent that can't be written makes mkdir fail with EACCES.
 func TestCreateKindIsClassifiedEndToEnd(t *testing.T) {
 	if os.Geteuid() == 0 {
 		t.Skip("root ignores directory permissions, so no EACCES can be induced")
 	}
 	root := t.TempDir()
-	// configfs.New roots AT the target dir, so the fabric group is root/iscsi
-	// -- NOT root/target/iscsi. Getting this wrong made an earlier version of
-	// this test create everything successfully in a writable tree and fail
-	// later on a WriteAttr, passing for a reason that had nothing to do with
-	// the classifier. Stage the fabric dir, then remove write permission so
-	// the target mkdir inside it gets EACCES.
+	// The root is the target directory, so the fabric is root/iscsi. It is
+	// there but can't be written.
 	fabric := filepath.Join(root, "iscsi")
 	if err := os.MkdirAll(fabric, 0o755); err != nil {
 		t.Fatal(err)
@@ -136,20 +119,15 @@ func TestCreateKindIsClassifiedEndToEnd(t *testing.T) {
 	}
 }
 
-// TestRemoveKindIsClassifiedEndToEnd is the half that matters most to an
-// operator. Every removal used to report KindBusy, which asserts "some
-// initiator or export is holding this object" -- a specific, actionable, and
-// in this case entirely false claim. An unwritable parent makes rmdir fail
-// EACCES with nothing holding anything.
+// TestRemoveKindIsClassifiedEndToEnd: rmdir failing with EACCES must not read
+// as busy, as nothing holds the object.
 func TestRemoveKindIsClassifiedEndToEnd(t *testing.T) {
 	if os.Geteuid() == 0 {
 		t.Skip("root ignores directory permissions, so no EACCES can be induced")
 	}
 	root := t.TempDir()
 	iqn := "iqn.2026-01.example:t"
-	// Stage a FULLY-FORMED target. A hand-rolled skeleton (just tpgt_1/) made
-	// an earlier version of this test fail during discover, on a missing np/
-	// dir, and pass on a Kind that came from a completely different call site.
+	// The target is complete, so that Discover succeeds.
 	stageTargets(t, root, Config{Targets: []Target{{IQN: iqn, TPGs: []TPG{{Tag: 1}}}}})
 	tgt := filepath.Join(root, "iscsi", iqn)
 	if err := os.Chmod(tgt, 0o500); err != nil {
@@ -169,17 +147,11 @@ func TestRemoveKindIsClassifiedEndToEnd(t *testing.T) {
 	}
 }
 
-// TestRemoveTPGReportsUnreadableChildGroup: removeTPG used to list acls/,
-// lun/ and np/ with `if names, err := ReadDir(...); err == nil`, skipping the
-// whole group on ANY error. The kernel creates all three with the TPG, so a
-// read failure is never routine: the children stay in place, and the final
-// rmdir then fails on the SYMPTOM (children present) having already discarded
-// the CAUSE (the group could not be listed).
+// TestRemoveTPGReportsUnreadableChildGroup: the kernel makes acls/, lun/ and
+// np/ with the TPG, so one that can't be listed is an error. The children it
+// hides keep the TPG from being removed, which alone would not say why.
 //
-// Driven white-box. Sync cannot reach this state because discover fail-stops
-// on the same unreadable directory first -- correctly, and that was verified
-// rather than assumed. The path still matters for direct callers and for a
-// permission change landing between discover and removal.
+// It calls removeTPG, as Sync fails on the same directory in Discover.
 func TestRemoveTPGReportsUnreadableChildGroup(t *testing.T) {
 	if os.Geteuid() == 0 {
 		t.Skip("root ignores directory permissions")
@@ -207,9 +179,8 @@ func TestRemoveTPGReportsUnreadableChildGroup(t *testing.T) {
 	}
 }
 
-// TestRemoveTPGTreatsAbsentChildGroupAsEmpty is the counter-test: absent must
-// stay ordinary, or the fix above would turn every partially-staged teardown
-// into a failure.
+// TestRemoveTPGTreatsAbsentChildGroupAsEmpty: a group that is not there has
+// nothing to remove.
 func TestRemoveTPGTreatsAbsentChildGroupAsEmpty(t *testing.T) {
 	root := t.TempDir()
 	iqn := "iqn.2026-01.example:t"
@@ -223,17 +194,9 @@ func TestRemoveTPGTreatsAbsentChildGroupAsEmpty(t *testing.T) {
 	}
 }
 
-// TestDiscoverReportsUnreadableIdentityAttrs: discovery read vendor_id,
-// product_id, revision, info and every managed attrib/* with `if v, err :=
-// ...; err == nil`, so an unreadable value was discovered as ABSENT.
-//
-// That is not a cosmetic loss. The identity fields feed a save/restore
-// round-trip, so an empty value gets written back to the kernel and
-// re-identifies the device to initiators keyed on it. info is worse: it
-// carries the backing mode, and the code that parses it already carries a
-// comment explaining that restoring a buffered device as O_DSYNC silently
-// changes the durability contract the operator chose. The parse was guarded;
-// the read was not.
+// TestDiscoverReportsUnreadableIdentityAttrs: an attribute that can't be read
+// is not absent. A config without it, applied again, would give initiators a
+// device with another identity or cache mode.
 func TestDiscoverReportsUnreadableIdentityAttrs(t *testing.T) {
 	if os.Geteuid() == 0 {
 		t.Skip("root ignores file permissions")
@@ -245,9 +208,7 @@ func TestDiscoverReportsUnreadableIdentityAttrs(t *testing.T) {
 			stageBackstoreDir(t, root, b)
 			p := filepath.Join(append([]string{root, "core",
 				string(b.Type) + "_" + strconv.Itoa(b.HBA), b.Name}, strings.Split(attr, "/")...)...)
-			// Create the attribute explicitly. Relying on the staging
-			// helper made every subtest SKIP, which reported as a green PASS
-			// over a test that ran nothing.
+			// Made here, so that no case depends on what the fixture has.
 			if err := os.MkdirAll(filepath.Dir(p), 0o755); err != nil {
 				t.Fatal(err)
 			}
@@ -271,19 +232,15 @@ func TestDiscoverReportsUnreadableIdentityAttrs(t *testing.T) {
 	}
 }
 
-// TestReportRetainsChangesMadeBeforeAFailure: Apply is explicitly not
-// transactional -- it converges by being re-run -- so a caller that gets an
-// error still needs to know what was already mutated. Returning a bare
-// Report{} on the error paths would say "nothing happened" about a kernel
-// that has already been changed.
+// TestReportRetainsChangesMadeBeforeAFailure: Apply doesn't undo what it did
+// before it failed, so the report must say it.
 func TestReportRetainsChangesMadeBeforeAFailure(t *testing.T) {
 	if os.Geteuid() == 0 {
 		t.Skip("root ignores directory permissions")
 	}
 	root := t.TempDir()
-	// The backstore is created first and succeeds; the target mkdir then
-	// fails because its parent is unwritable. core/ must exist: configfs
-	// Mkdir is single-level and will not create intermediate directories.
+	// The backstore is created, then the target's mkdir fails as its parent
+	// can't be written. Mkdir makes one level only, so core/ must exist.
 	if err := os.MkdirAll(filepath.Join(root, "core"), 0o755); err != nil {
 		t.Fatal(err)
 	}
@@ -297,6 +254,7 @@ func TestReportRetainsChangesMadeBeforeAFailure(t *testing.T) {
 	t.Cleanup(func() { os.Chmod(fabric, 0o755) })
 
 	b := testBackstore()
+	stageBackstoreDir(t, root, b)
 	rep, err := New(configfs.New(root)).Apply(Config{
 		Backstores: []Backstore{b},
 		Targets:    []Target{{IQN: "iqn.2026-01.example:t", TPGs: []TPG{{Tag: 1}}}},
@@ -310,30 +268,23 @@ func TestReportRetainsChangesMadeBeforeAFailure(t *testing.T) {
 	}
 }
 
-// TestKindOfFindsAnErrorInsideAJoin pins KindOf's own contract: "if it is (or
-// WRAPS) an *Error". errors.Join wrapping is wrapping by the standard
-// library's definition, and errors.As finds it.
-//
-// The hand-rolled loop this replaced followed only Unwrap() error, so it
-// returned KindUnknown here. KindOf is the one function the package offers so
-// callers can react without string matching, and an orchestrator aggregating
-// errors from several volumes -- the natural way to hit a joined error -- got
-// nothing and had to fall back to matching strings.
+// TestKindOfFindsAnErrorInsideAJoin: KindOf finds an *Error wherever errors.As
+// does.
 func TestKindOfFindsAnErrorInsideAJoin(t *testing.T) {
 	inner := errf(KindBusy, "rmdir", "backstore/vol0", errors.New("device or resource busy"))
 
 	if got := KindOf(errors.Join(errors.New("unrelated"), inner)); got != KindBusy {
 		t.Errorf("KindOf(errors.Join(..., *Error)) = %v, want %v", got, KindBusy)
 	}
-	// %w twice produces the same multi-unwrap shape.
+	// Two %w wrap in the same way.
 	if got := KindOf(fmt.Errorf("volume a: %w; volume b: %w", errors.New("x"), inner)); got != KindBusy {
 		t.Errorf("KindOf(multi-%%w) = %v, want %v", got, KindBusy)
 	}
-	// The single-unwrap chain must keep working.
+	// A single %w.
 	if got := KindOf(fmt.Errorf("wrapped: %w", inner)); got != KindBusy {
 		t.Errorf("KindOf(single %%w) = %v, want %v", got, KindBusy)
 	}
-	// And a plain error is still unknown, so this test can fail.
+	// Any other error has no Kind.
 	if got := KindOf(errors.New("plain")); got != KindUnknown {
 		t.Errorf("KindOf(plain) = %v, want %v", got, KindUnknown)
 	}

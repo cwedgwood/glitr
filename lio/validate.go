@@ -1,19 +1,18 @@
 package lio
 
 import (
+	"math"
 	"net/netip"
+	"slices"
 	"strings"
 )
 
 // maxIQNLen is the maximum length of an iSCSI name (RFC 3720 section 3.2.6.1).
 const maxIQNLen = 223
 
-// validIQNSeg reports whether an IQN is usable as a configfs path segment
-// (LIO stores target and initiator IQNs as directory names under iscsi/ and
-// acls/). Rejecting an unsafe IQN here — before the appliance persists it —
-// prevents a "poison record" that passes prefix validation but is rejected by
-// configfs at reconcile time, which would fail every subsequent startup replay.
-// iSCSI names are <= maxIQNLen bytes (RFC 3720).
+// validIQNSeg reports whether an iSCSI name can be the name of a configfs
+// directory, and can be written to a saved reservation record, whose fields are
+// separated by commas. RFC 3720 names have none.
 func validIQNSeg(iqn string) bool {
 	if iqn == "" || iqn == "." || iqn == ".." || len(iqn) > maxIQNLen {
 		return false
@@ -22,12 +21,6 @@ func validIQNSeg(iqn string) bool {
 		if r == '/' || r == ' ' || r < 0x20 || r == 0x7f {
 			return false
 		}
-		// A comma is legal in a configfs name but not here: an IQN is
-		// embedded verbatim in SCSI-3 PR APTPL records, which the kernel
-		// parses as a comma-separated k=v list. An IQN containing a comma
-		// would inject extra fields (res_holder, sa_res_key, ...) into a
-		// restored reservation. Rejected at the boundary rather than escaped
-		// later. RFC 3720 iSCSI names do not contain commas.
 		if r == ',' {
 			return false
 		}
@@ -35,21 +28,13 @@ func validIQNSeg(iqn string) bool {
 	return true
 }
 
-// ValidInitiatorIQN reports whether s is a well-formed, configfs-safe iSCSI
-// initiator IQN: it starts with "iqn." and is a usable configfs path segment.
-// Exposed so the appliance can reject a bad IQN at its API boundary with the
-// same rule the reconcile layer enforces (avoiding a persisted poison record).
+// ValidInitiatorIQN reports whether Validate accepts s as an initiator's name.
 func ValidInitiatorIQN(s string) bool {
 	return strings.HasPrefix(s, "iqn.") && validIQNSeg(s)
 }
 
-// ValidTargetIQN reports whether s is a well-formed, configfs-safe target
-// name. Targets may also be named naa.<hex>, which initiators may not.
-//
-// Exposed for the same reason as ValidInitiatorIQN: a caller that takes this
-// from configuration should be able to reject it AT ITS OWN BOUNDARY, with a
-// message naming the setting, rather than have it surface later as a
-// reconcile failure that reads like a kernel problem.
+// ValidTargetIQN reports whether Validate accepts s as a target's name. That
+// may also be naa.<hex>, which an initiator's may not.
 func ValidTargetIQN(s string) bool {
 	return (strings.HasPrefix(s, "iqn.") || strings.HasPrefix(s, "naa.")) && validIQNSeg(s)
 }
@@ -58,7 +43,7 @@ func ValidTargetIQN(s string) bool {
 // before any configfs operation is attempted. It reports the first
 // problem found as an *Error with Kind KindInvalidSpec.
 func (c Config) Validate() error {
-	names := map[string]bool{}
+	names, wwns := map[string]bool{}, map[string]string{}
 	for _, b := range c.Backstores {
 		if err := b.validate(); err != nil {
 			return errf(KindInvalidSpec, "validate", "backstore/"+b.Name, err)
@@ -68,6 +53,13 @@ func (c Config) Validate() error {
 				wrapf("duplicate backstore name"))
 		}
 		names[b.Name] = true
+		// Initiators take equal serials for paths to one device, and saved
+		// reservations are filed by serial.
+		if other, dup := wwns[b.WWN]; dup {
+			return errf(KindInvalidSpec, "validate", "backstore/"+b.Name,
+				wrapf("wwn %s is already used by backstore %q", b.WWN, other))
+		}
+		wwns[b.WWN] = b.Name
 	}
 	tgtIQNs := map[string]bool{}
 	for _, t := range c.Targets {
@@ -95,12 +87,6 @@ func (b Backstore) validate() error {
 	if strings.ContainsAny(b.Name, "/ \t\n") {
 		return wrapf("backstore name %q contains invalid characters", b.Name)
 	}
-	// "." and ".." pass the character check but are not names configfs will
-	// ever accept, so a record carrying one is a POISON RECORD: it validates
-	// when the appliance persists it and then fails at every reconcile
-	// afterwards, including startup replay. Rejected here for the same reason
-	// validIQNSeg rejects them, and for the one name a caller most often
-	// derives from something a user typed.
 	if b.Name == "." || b.Name == ".." {
 		return wrapf("backstore name %q is not a name configfs accepts", b.Name)
 	}
@@ -110,47 +96,44 @@ func (b Backstore) validate() error {
 	if b.Dev == "" {
 		return wrapf("backstore backing device/file path is required")
 	}
-	if b.WWN != "" && !isHex16(b.WWN) {
-		return wrapf("wwn %q must be 16 lowercase hex digits", b.WWN)
+	// The kernel splits the control string on commas and newlines, so either
+	// would open (and for fileio, create) some other path.
+	if strings.ContainsAny(b.Dev, ",\n\x00") {
+		return wrapf("backing path %q contains a comma, newline or NUL", b.Dev)
 	}
-	if v, ok := b.Attributes["block_size"]; ok {
-		if !validBlockSize(v) {
-			return wrapf("block_size %q must be one of 512, 1024, 2048, 4096", v)
+	// Longer paths are silently truncated by the fileio control parser
+	// (FD_MAX_DEV_NAME), or refused by udev_path, which counts our newline
+	// against SE_UDEV_PATH_LEN.
+	maxDev := 510
+	if b.Type == FileIO {
+		maxDev = 255
+	}
+	if len(b.Dev) > maxDev {
+		return wrapf("backing path is %d bytes, longer than the kernel's limit of %d", len(b.Dev), maxDev)
+	}
+	if !isHex16(b.WWN) {
+		return wrapf("wwn %q must be 16 lowercase hex digits, so that no two devices are taken for one", b.WWN)
+	}
+	// The kernel accepts a write that hides the cache of a buffered device,
+	// after which initiators never flush data that is only in memory.
+	if v, ok := b.Attributes["emulate_write_cache"]; ok && b.Type == FileIO && b.BufferedIO && v != "1" {
+		return wrapf("emulate_write_cache is %q, but buffered_io requires \"1\"", v)
+	}
+	// The kernel also takes y, on, true and others, but reads them back as 0 or
+	// 1, so they would never compare equal.
+	for _, k := range []string{"emulate_write_cache", "force_pr_aptpl"} {
+		if v, ok := b.Attributes[k]; ok && v != "0" && v != "1" {
+			return wrapf("%s %q must be 0 or 1", k, v)
 		}
-		// NOTE: size-vs-block-size alignment is deliberately NOT checked here.
-		//
-		// Validate runs over the WHOLE desired config on every reconcile, and
-		// returns on the first bad backstore, so a rule enforced here rejects
-		// the entire tree -- including every healthy export -- because of one
-		// record. An unaligned size is a property of an ALREADY EXISTING
-		// volume that no reconcile can fix (block_size is immutable while
-		// exported), and the kernel has silently floored the block count for
-		// it all along, so failing here removes a working device to protect
-		// nobody. Under Restart=on-failure that is a crash loop against a
-		// healthy tree.
-		//
-		// The check therefore lives on the CREATE path, in controlString,
-		// where the size is actually being chosen and where the effective
-		// size (which may come from the backing file rather than b.Size) is
-		// known. Callers that pick sizes -- storage.Store.Create/Resize and
-		// the appliance -- enforce it at their own boundaries too.
+	}
+	// linux v6.6 drivers/target/target_core_configfs.c, block_size_store. Whether
+	// the size is a multiple of it is checked when the backstore is created, by
+	// controlString. An existing device can't be changed, and must not fail the
+	// whole config.
+	if v, ok := b.Attributes["block_size"]; ok && !slices.Contains([]string{"512", "1024", "2048", "4096"}, v) {
+		return wrapf("block_size %q must be one of 512, 1024, 2048, 4096", v)
 	}
 	return nil
-}
-
-// validBlockSize reports whether v is a block size the kernel will accept.
-//
-// The kernel validates this itself and returns a bare EINVAL
-// (linux v6.6 drivers/target/target_core_configfs.c:1125-1129); checking here
-// turns "write failed" into a message naming the legal values. The set is the
-// KERNEL's, deliberately -- a narrower policy (the appliance allows only 512
-// and 4096) belongs to the caller, not to this library.
-func validBlockSize(v string) bool {
-	switch v {
-	case "512", "1024", "2048", "4096":
-		return true
-	}
-	return false
 }
 
 func (t Target) validate(backstores map[string]bool) error {
@@ -168,6 +151,10 @@ func (t Target) validate(backstores map[string]bool) error {
 		if tpg.Tag < 1 {
 			return errf(KindInvalidSpec, "validate", id,
 				wrapf("TPG tag must be >= 1, got %d", tpg.Tag))
+		}
+		if tpg.Tag > math.MaxUint16 {
+			return errf(KindInvalidSpec, "validate", id,
+				wrapf("TPG tag must be <= %d, got %d", math.MaxUint16, tpg.Tag))
 		}
 		if tpgTags[tpg.Tag] {
 			return errf(KindInvalidSpec, "validate", id,
@@ -190,21 +177,16 @@ func (t Target) validate(backstores map[string]bool) error {
 					wrapf("LUN %d references unknown backstore %q", l.Index, l.Backstore))
 			}
 		}
-		// netip.AddrPort is comparable and canonical, so it is the key
-		// directly: two spellings of one address are one map entry, and a
-		// character check for "/ \t\n" is unnecessary because an Addr cannot
-		// hold them. Both used to be done by hand on a string, and the
-		// duplicate check missed every alternative IPv6 spelling.
 		portals := map[netip.AddrPort]bool{}
 		for _, p := range tpg.Portals {
 			if !p.IP.IsValid() {
 				return errf(KindInvalidSpec, "validate", id, wrapf("portal IP is required"))
 			}
-			// No range check: Portal.Port is a uint16, so out of range is
-			// not representable. It used to be an int and this guard was the
-			// only thing standing between a caller's bad value and String
-			// silently narrowing it to a plausible port.
-			key := netip.AddrPortFrom(p.IP, p.port())
+			if p.IP.Zone() != "" {
+				return errf(KindInvalidSpec, "validate", id,
+					wrapf("portal IP %s has a zone, which is not supported", p.IP))
+			}
+			key := p.key()
 			if portals[key] {
 				return errf(KindInvalidSpec, "validate", id, wrapf("duplicate portal %s", key))
 			}

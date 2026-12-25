@@ -1,11 +1,13 @@
 package appliance
 
 import (
+	"bytes"
 	"context"
 	"errors"
 	"fmt"
 	"net/http"
 	"net/netip"
+	"os"
 	"slices"
 	"strings"
 	"testing"
@@ -15,35 +17,32 @@ import (
 	"github.com/cwedgwood/glitr/storage"
 )
 
-// TestDesiredLIOValidateGate is the poison-record guard: a host carrying an
-// invalid IQN must make desiredLIO().Validate() fail, so commit() rejects the
-// request BEFORE persisting (a persisted bad record would brick startup replay).
+// TestDesiredLIOValidateGate is the poison-record guard: a change whose desired
+// LIO state is invalid must be refused before it is saved, because the next
+// start would refuse the record.
 func TestDesiredLIOValidateGate(t *testing.T) {
-	store, err := storage.Open(t.TempDir())
+	c := bareCoordinator(t)
+	if err := c.persist(context.Background(), nil); err != nil {
+		t.Fatal(err)
+	}
+	before, err := os.ReadFile(c.dbPath)
 	if err != nil {
 		t.Fatal(err)
 	}
-	c := &Coordinator{
-		store: store,
-		cfg:   Config{TargetIQN: "iqn.2026-01.dev.glitr:app"},
-		st: db{
-			Hosts:   []*Host{{UUID: "h1", Name: "h1", Bindings: Bindings{IQNs: []string{"NOT_A_VALID_IQN"}}}},
-			Exports: map[string]int{},
-		},
-	}
-	if err := c.desiredLIO().Validate(); err == nil {
-		t.Fatal("desiredLIO().Validate() must reject an invalid initiator IQN (poison guard)")
-	}
-}
 
-func TestValidIQN(t *testing.T) {
-	if !validIQN("iqn.2026-01.dev.glitr:host") {
-		t.Fatal("valid IQN rejected")
+	err = c.commit(context.Background(), nil, func() error {
+		c.st.Hosts = append(c.st.Hosts, &Host{UUID: hHolder, Name: "h1",
+			Bindings: Bindings{IQNs: []string{"NOT_A_VALID_IQN"}}})
+		return nil
+	})
+	if err == nil {
+		t.Error("an invalid initiator IQN was accepted")
 	}
-	for _, bad := range []string{"", "host", "naa.123", "IQN.x"} {
-		if validIQN(bad) {
-			t.Errorf("validIQN accepted %q", bad)
-		}
+	if len(c.st.Hosts) != 0 {
+		t.Error("the refused host is still in memory")
+	}
+	if after, err := os.ReadFile(c.dbPath); err != nil || !bytes.Equal(after, before) {
+		t.Errorf("the refused change reached the db (%v):\n%s", err, after)
 	}
 }
 
@@ -88,19 +87,56 @@ func TestValidateLoadedRejectsCorruptDb(t *testing.T) {
 	iqn := "iqn.2025-01.example:init1"
 
 	obj := func(uuid, name string, kind Kind) *Object {
-		return &Object{UUID: uuid, Name: name, Kind: kind, WWN: "aaaabbbbccccdddd",
+		return &Object{UUID: uuid, Name: name, Kind: kind,
+			WWN:      strings.ReplaceAll(uuid, "-", "")[:16],
 			Capacity: 1 << 20, BlockSize: DefaultBlockSize, State: stateReady}
+	}
+	with := func(o *Object, edit func(*Object)) db {
+		edit(o)
+		return db{Objects: []*Object{obj(volB, "intact", KindVolume), o}}
 	}
 	host := func(uuid, name string, iqns ...string) *Host {
 		return &Host{UUID: uuid, Name: name, Bindings: Bindings{IQNs: iqns}}
 	}
 
+	wants := map[string]string{
+		"null-object":                   "null object",
+		"null-host":                     "null host",
+		"null-connection":               "null connection",
+		"bad-object-uuid":               "ill-formed object uuid",
+		"unnamed-object":                "name is required",
+		"unknown-kind":                  "unknown kind",
+		"duplicate-object-uuid":         "duplicate object uuid",
+		"duplicate-volume-name":         `two volumes named "same"`,
+		"object-name-with-slash":        "object " + volA + ": ",
+		"no-wwn":                        "invalid wwn",
+		"malformed-wwn":                 "invalid wwn",
+		"duplicate-wwn":                 "claimed by both object " + volB + " and " + volA,
+		"no-block-size":                 "block_size 0",
+		"unsupported-block-size":        "block_size 1024",
+		"smaller-than-a-block":          "capacity 511",
+		"bad-host-uuid":                 "ill-formed host uuid",
+		"unnamed-host":                  "name is required",
+		"duplicate-host":                "duplicate host uuid",
+		"duplicate-host-name":           `two hosts named "same"`,
+		"bad-iqn":                       "invalid initiator IQN",
+		"iqn-claimed-twice":             "claimed by both host " + hostA + " and " + hostB,
+		"connection-to-unknown-object":  "unknown object",
+		"connection-to-unknown-host":    "unknown host",
+		"lun-out-of-range":              "out-of-range lun",
+		"duplicate-connection":          "duplicate connection",
+		"duplicate-lun-on-host":         "two connections at lun 1",
+		"attached-without-export-index": "no export index",
+		"export-index-collision":        "claimed by both object",
+		"export-bad-uuid":               "ill-formed object uuid",
+		"export-index-out-of-range":     "out-of-range index",
+	}
 	for name, st := range map[string]db{
 		"null-object":     {Objects: []*Object{nil}},
 		"null-host":       {Hosts: []*Host{nil}},
 		"null-connection": {Connections: []*Connection{nil}},
 
-		"bad-object-uuid": {Objects: []*Object{obj("not-a-uuid", "v", KindVolume)}},
+		"bad-object-uuid": {Objects: []*Object{{UUID: "not-a-uuid", Name: "v", Kind: KindVolume}}},
 		"unnamed-object":  {Objects: []*Object{obj(volA, "", KindVolume)}},
 		"unknown-kind":    {Objects: []*Object{obj(volA, "v", Kind("neither"))}},
 		"duplicate-object-uuid": {Objects: []*Object{
@@ -109,6 +145,14 @@ func TestValidateLoadedRejectsCorruptDb(t *testing.T) {
 		"duplicate-volume-name": {Objects: []*Object{
 			obj(volA, "same", KindVolume), obj(volB, "same", KindVolume)}},
 		"object-name-with-slash": {Objects: []*Object{obj(volA, "a/b", KindVolume)}},
+
+		"no-wwn":        with(obj(volA, "v", KindVolume), func(o *Object) { o.WWN = "" }),
+		"malformed-wwn": with(obj(volA, "v", KindVolume), func(o *Object) { o.WWN = "AAAABBBBCCCCDDDD" }),
+		"duplicate-wwn": with(obj(volA, "v", KindVolume), func(o *Object) { o.WWN = "4444444444444444" }),
+
+		"no-block-size":          with(obj(volA, "v", KindVolume), func(o *Object) { o.BlockSize = 0 }),
+		"unsupported-block-size": with(obj(volA, "v", KindVolume), func(o *Object) { o.BlockSize = 1024 }),
+		"smaller-than-a-block":   with(obj(volA, "v", KindVolume), func(o *Object) { o.Capacity = 511 }),
 
 		"bad-host-uuid":  {Hosts: []*Host{host("not-a-uuid", "h", iqn)}},
 		"unnamed-host":   {Hosts: []*Host{host(hostA, "", iqn)}},
@@ -141,14 +185,24 @@ func TestValidateLoadedRejectsCorruptDb(t *testing.T) {
 				{ObjectUUID: volA, HostUUID: hostA, LUN: 1},
 				{ObjectUUID: volB, HostUUID: hostA, LUN: 1}}},
 
+		"attached-without-export-index": {
+			Objects:     []*Object{obj(volA, "v", KindVolume)},
+			Hosts:       []*Host{host(hostA, "h", iqn)},
+			Connections: []*Connection{{ObjectUUID: volA, HostUUID: hostA, LUN: 1}},
+			Exports:     map[string]int{}},
 		// Two objects at one TPG LUN index cannot both be exported.
-		"export-index-collision": {Exports: map[string]int{volA: 0, volB: 0}},
-		"export-bad-uuid":        {Exports: map[string]int{"../etc": 0}},
+		"export-index-collision":    {Exports: map[string]int{volA: 0, volB: 0}},
+		"export-bad-uuid":           {Exports: map[string]int{"../etc": 0}},
+		"export-index-out-of-range": {Exports: map[string]int{volA: maxLUN + 1}},
 	} {
 		t.Run(name, func(t *testing.T) {
+			if st.Exports == nil {
+				st.Exports = map[string]int{volA: 0, volB: 1}
+			}
 			c := &Coordinator{dbPath: "test.json", st: st}
-			if err := c.validateLoaded(); err == nil {
-				t.Fatalf("validateLoaded accepted corrupt db %+v", st)
+			err := c.validateLoaded()
+			if want := wants[name]; err == nil || want == "" || !strings.Contains(err.Error(), want) {
+				t.Fatalf("error is %v, want one that says %q", err, want)
 			}
 		})
 	}
@@ -163,6 +217,13 @@ func TestValidateLoadedRejectsCorruptDb(t *testing.T) {
 	c := &Coordinator{dbPath: "test.json", st: good}
 	if err := c.validateLoaded(); err != nil {
 		t.Fatalf("validateLoaded rejected a valid db: %v", err)
+	}
+
+	// A capacity with a partial last block predates the alignment rule.
+	partial := with(obj(volA, "v", KindVolume), func(o *Object) { o.Capacity = 1<<20 + 7 })
+	c = &Coordinator{dbPath: "test.json", st: partial}
+	if err := c.validateLoaded(); err != nil {
+		t.Errorf("an unaligned capacity must still load: %v", err)
 	}
 
 	// A volume and a snapshot may hold the SAME name. Separate kinds mean

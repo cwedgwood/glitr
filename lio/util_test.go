@@ -5,19 +5,29 @@ import (
 	"testing"
 )
 
-func TestParseInfoSize(t *testing.T) {
-	// Real fileio info line: "Size: N" appears AFTER "SectorSize: 512".
-	info := "Status: ACTIVATED  Max Queue Depth: 0  SectorSize: 512  " +
-		"HwMaxSectors: 16384\n        TCM FILEIO ID: 0        " +
-		"File: /var/lib/glitr/x.img  Size: 134217728  Mode: O_DSYNC Async: 0"
-	if got := parseInfoSize(info); got != 134217728 {
-		t.Fatalf("parseInfoSize = %d; want 134217728 (must not match SectorSize)", got)
+func TestParseInfo(t *testing.T) {
+	// The real shape: "SectorSize:" comes first, then the backing filename.
+	line := func(dev, tail string) string {
+		return "Status: ACTIVATED  Max Queue Depth: 0  SectorSize: 512  " +
+			"HwMaxSectors: 16384\n        TCM FILEIO ID: 0        File: " + dev + tail
 	}
-	if got := parseInfoSize("SectorSize: 4096  Size: 268435456 x"); got != 268435456 {
-		t.Fatalf("parseInfoSize(4096 case) = %d; want 268435456", got)
-	}
-	if got := parseInfoSize("no size here"); got != -1 {
-		t.Fatalf("parseInfoSize(absent) = %d; want -1", got)
+	for _, tc := range []struct {
+		name, info string
+		size       int64
+		mode       string
+	}{
+		{"write-through", line("/x.img", "  Size: 134217728  Mode: O_DSYNC Async: 0\n"), 134217728, "O_DSYNC"},
+		{"buffered", line("/x.img", "  Size: 4096  Mode: Buffered-WCE Async: 0"), 4096, "Buffered-WCE"},
+		{"fields in the filename", line("/x  Size: 1  Mode: O_DSYNC Async: 0",
+			"  Size: 4096  Mode: Buffered-WCE Async: 0"), 4096, "Buffered-WCE"},
+		{"unknown mode", line("/x.img", "  Size: 4096  Mode: DirectIO Async: 0"), 4096, ""},
+		{"no mode", line("/x.img", "  Size: 4096"), -1, ""},
+		{"no size", line("/x.img", "  Mode: O_DSYNC Async: 0"), -1, ""},
+		{"size overflow", line("/x.img", "  Size: 99999999999999999999  Mode: O_DSYNC Async: 0"), -1, ""},
+	} {
+		if size, mode := parseInfo(tc.info); size != tc.size || mode != tc.mode {
+			t.Errorf("%s: parseInfo = %d, %q; want %d, %q", tc.name, size, mode, tc.size, tc.mode)
+		}
 	}
 }
 
@@ -38,17 +48,11 @@ func TestIsHex16(t *testing.T) {
 }
 
 func TestBackstoreWWNValidation(t *testing.T) {
-	base := Backstore{Type: FileIO, Name: "d0", Dev: "/tmp/d0.img"}
-	if err := base.validate(); err != nil {
-		t.Fatalf("empty wwn should be valid: %v", err)
-	}
-	base.WWN = "1234567890abcdef"
-	if err := base.validate(); err != nil {
-		t.Fatalf("16-hex wwn should be valid: %v", err)
-	}
-	base.WWN = "NOThex"
-	if err := base.validate(); err == nil {
-		t.Fatalf("non-hex wwn should be rejected")
+	for wwn, valid := range map[string]bool{"": false, "1234567890abcdef": true, "NOThex": false} {
+		b := Backstore{Type: FileIO, Name: "d0", Dev: "/tmp/d0.img", WWN: wwn}
+		if err := b.validate(); (err == nil) != valid {
+			t.Errorf("serial %q: %v, want valid %v", wwn, err, valid)
+		}
 	}
 }
 

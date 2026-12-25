@@ -48,7 +48,9 @@ type Shell struct {
 }
 
 // NewShell returns a shell rooted at "/" driving manager m. Output is written
-// to out; lock (may be nil) guards mutating verbs.
+// to out; lock (may be nil) guards mutating verbs. m has to have saved reservations
+// (lio.Manager.SetSavedReservations), or a backstore that comes back, by restore or
+// by create with the serial it had, comes back without its reservation.
 func NewShell(m *lio.Manager, out io.Writer, lock *Lock) *Shell {
 	return &Shell{m: m, out: out, lock: lock, cwd: rootNode()}
 }
@@ -78,27 +80,36 @@ func (s *Shell) Prompt() string { return "lish " + s.pathOf(s.cwd) + "> " }
 // Done reports whether the session was ended (exit/quit).
 func (s *Shell) Done() bool { return s.done }
 
-// Exec runs a single command line and returns any error (which the caller
-// prints; it is not fatal to an interactive session).
-func (s *Shell) Exec(line string) error {
+// Exec runs a single command line, split at white space, and returns any error
+// (which the caller prints; it is not fatal to an interactive session).
+func (s *Shell) Exec(line string) error { return s.ExecArgs(strings.Fields(line)) }
+
+// ExecArgs is Exec for a command that is already split, whose arguments may have
+// spaces in them.
+func (s *Shell) ExecArgs(args []string) error {
 	s.invalidate() // each command sees fresh kernel state
-	fields := strings.Fields(line)
-	if len(fields) == 0 {
+	if len(args) == 0 {
 		return nil
 	}
-	cmd, args := fields[0], fields[1:]
-	// ONE lock decision, from the classifier both surfaces share. The bug this
-	// replaced was two dispatchers disagreeing about `save`; leaving the
-	// classification inline here would have left them free to disagree again
-	// about the next verb.
-	if VerbMutates(cmd) {
+	cmd, args := args[0], args[1:]
+	if verbMutates(cmd) {
 		return s.withLock(func() error { return s.dispatch(cmd, args) })
 	}
 	return s.dispatch(cmd, args)
 }
 
-// dispatch routes a verb. It takes no view on locking -- see Exec.
+// maxOperands limits the verbs that don't check their operands themselves. One that
+// is ignored may have been meant to say which file, or how much to delete.
+var maxOperands = map[string]int{
+	"ls": 1, "tree": 1, "cd": 1, "info": 1, "pwd": 0, "help": 0, "?": 0, "exit": 0, "quit": 0,
+	"save": 1, "saveconfig": 1, "restore": 1, "restoreconfig": 1, "enable": 0, "disable": 0,
+}
+
+// dispatch routes a verb. It takes no view on locking -- see ExecArgs.
 func (s *Shell) dispatch(cmd string, args []string) error {
+	if n, ok := maxOperands[cmd]; ok && len(args) > n {
+		return fmt.Errorf("%s doesn't take %q", cmd, args[n:])
+	}
 	switch cmd {
 	case "ls":
 		return s.cmdLs(args)
@@ -123,41 +134,24 @@ func (s *Shell) dispatch(cmd string, args []string) error {
 	case "restoreconfig", "restore":
 		return s.cmdRestore(args)
 	case "clearconfig", "clear":
-		return s.cmdClear()
+		return s.cmdClear(args)
 	default:
 		// Contextual, node-specific mutating verbs.
 		return s.cmdContextual(cmd, args)
 	}
 }
 
-// VerbMutates reports whether a lish verb changes kernel state and therefore
-// needs the host-wide writer lock.
+// verbMutates reports whether a verb changes kernel state and therefore needs the
+// host-wide writer lock. The read-only verbs are listed and all others mutate, so a
+// new one that is missing here is locked needlessly, not left to race an appliance.
 //
-// ONE classifier for both surfaces -- the `lish <verb>` CLI and the
-// interactive shell. They used to carry separate rules and disagreed about
-// `save`: the shell treated it as read-only while the CLI wrapped it in the
-// lock, so `lish save` refused to run whenever applianced held the lock,
-// reporting "refusing to mutate" about an operation that only reads configfs
-// and writes a file elsewhere. Fixing the CLI alone left two independent lists
-// still free to drift, which a review pointed out; this is the shared one.
-//
-// READ-ONLY IS THE ENUMERATED SET and everything else mutates. That direction
-// matters: the shell's contextual verbs (create, delete, set, ...) are
-// open-ended, so a read-only default would silently leave a NEW mutating verb
-// unlocked and racing a live appliance. Being wrong here instead over-locks a
-// read, which is visible and recoverable.
-//
-// `save` is read-only despite writing a file: it is Discover plus a write
-// OUTSIDE configfs. The exposure that accepts -- a save concurrent with a
-// reconcile can capture a tree mid-change -- is the same one every other read
-// has, and a save that cannot run is strictly worse than one that might need
-// repeating. A shared lock is not the alternative: applianced holds the
-// exclusive lock for its whole LIFETIME, not per reconcile, so any shared
-// acquisition would block until the daemon exited.
-func VerbMutates(verb string) bool {
+// save only reads configfs and writes a file elsewhere. applianced holds the lock for
+// as long as it runs, and saving must work then. If another writer is part way through
+// a change, the file can have half of it.
+func verbMutates(verb string) bool {
 	switch verb {
 	case "ls", "tree", "cd", "pwd", "help", "?", "exit", "quit",
-		"info", "get", "save", "saveconfig", "discover", "validate":
+		"info", "get", "save", "saveconfig":
 		return false
 	}
 	return true
@@ -350,13 +344,70 @@ func (s *Shell) mutate(edit func(cfg *lio.Config) error) error {
 	if err != nil {
 		return err
 	}
+	refused := cfg.Validate()
 	if err := edit(&cfg); err != nil {
 		return err
 	}
-	if _, err := s.m.Sync(cfg); err != nil {
+	rep, err := s.m.Sync(cfg)
+	s.invalidate()
+	err = PrintReport(s.out, "", rep, err)
+	if err != nil && refused != nil {
+		return fmt.Errorf("%w%s", err, refusedAdvice)
+	}
+	return err
+}
+
+// refusedAdvice is for a live tree that lio refuses, such as one with a backstore
+// that something else made without a serial. As every edit syncs the whole tree, one
+// that doesn't put it right is refused, whatever it was for.
+const refusedAdvice = `
+The live tree was refused before this command too, and lish can change nothing until that is put right.
+If one backstore is all that is wrong and no LUN uses it, delete it, or give it a serial: cd to it, then
+  set wwn <16 lowercase hex digits>
+Otherwise, stop every initiator, and then:
+  lish discover > FILE
+  lish clear             (removes every export on this host)
+  correct FILE           (each backstore needs a "wwn" of its own)
+  lish restore FILE
+With another serial it is another disk to initiators, and a reservation saved under the old one is not
+restored: first make sure that no host which that kept out can still write.`
+
+// PrintReport shows what a Sync that returned rep and err did, and returns the
+// error its command should. Finishing without an error is not enough for
+// success: the kernel can refuse a setting on an exported volume, and a saved
+// reservation can fail to take effect.
+//
+// done describes a command that set the whole configuration, and is shown only if all
+// of it is in effect. It is empty for one edit, which is not blamed for a
+// reservation that was already out of effect before it.
+func PrintReport(w io.Writer, done string, rep lio.Report, err error) error {
+	for _, d := range rep.Drift {
+		fmt.Fprintf(w, "WARNING: %s\n", d)
+	}
+	for _, u := range rep.APTPLUnbound {
+		fmt.Fprintf(w, "WARNING: reservation: %s\n", u)
+	}
+	for _, h := range rep.Held {
+		fmt.Fprintf(w, "WARNING: %s is not exported to any initiator: %s\n", h.Name, h)
+	}
+	if err != nil {
+		if len(rep.Changes) > 0 {
+			fmt.Fprintf(w, "stopped part way, after:\n  %s\n", strings.Join(rep.Changes, "\n  "))
+		}
 		return err
 	}
-	s.invalidate()
+	switch {
+	case len(rep.Held) > 0:
+		return fmt.Errorf("%d backstores are held back until their saved reservations can be "+
+			"restored (see the warnings)", len(rep.Held))
+	case len(rep.Drift) > 0:
+		return fmt.Errorf("%d settings are not as requested (see the warnings)", len(rep.Drift))
+	case done != "" && len(rep.APTPLUnbound) > 0:
+		return fmt.Errorf("%d saved reservations are not confirmed to be in effect (see the warnings)", len(rep.APTPLUnbound))
+	}
+	if done != "" {
+		fmt.Fprintf(w, "%s (%d changes)\n", done, len(rep.Changes))
+	}
 	return nil
 }
 

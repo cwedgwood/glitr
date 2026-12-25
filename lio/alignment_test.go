@@ -9,24 +9,17 @@ import (
 	"github.com/cwedgwood/glitr/lio/configfs"
 )
 
-// TestUnalignedSizeDoesNotFailWholeConfigValidation is the library half of a
-// whole-appliance outage.
-//
-// Config.Validate runs over the ENTIRE desired config on every reconcile and
-// returns on the first bad backstore, so a size rule enforced there rejects
-// the whole tree -- every healthy export included -- because of one record.
-// An unaligned size belongs to an already-existing volume that no reconcile
-// can fix (block_size is immutable while exported), and the kernel has
-// floored the block count for it all along, so failing here removes a working
-// device to protect nobody.
+// TestUnalignedSizeDoesNotFailWholeConfigValidation: the kernel rounds an
+// unaligned size down and serves the rest, and an exported device can't change
+// its block size. So one such device must not make Validate refuse the whole
+// config.
 func TestUnalignedSizeDoesNotFailWholeConfigValidation(t *testing.T) {
 	bad := testBackstore()
 	bad.Size = 1000001
 	bad.Attributes = map[string]string{"block_size": "512"}
 
 	if err := (Config{Backstores: []Backstore{bad}}).Validate(); err != nil {
-		t.Fatalf("an unaligned size must not fail whole-config validation -- that is a "+
-			"crash loop against an otherwise healthy tree: %v", err)
+		t.Fatalf("an unaligned size must not fail the whole config: %v", err)
 	}
 
 	// The value itself is still validated: that is static, and a block size
@@ -37,9 +30,8 @@ func TestUnalignedSizeDoesNotFailWholeConfigValidation(t *testing.T) {
 	}
 }
 
-// TestUnalignedSizeIsRefusedOnCreate: the check moves to where the size is
-// actually being chosen. Bringing a short device into existence is a
-// different act from declining to reconcile one that already exists.
+// TestUnalignedSizeIsRefusedOnCreate: a new device must not come out shorter
+// than asked.
 func TestUnalignedSizeIsRefusedOnCreate(t *testing.T) {
 	root := t.TempDir()
 	b := testBackstore()
@@ -57,10 +49,8 @@ func TestUnalignedSizeIsRefusedOnCreate(t *testing.T) {
 	}
 }
 
-// TestUnalignedBackingFileIsRefusedWhenSizeOmitted closes the gap that the
-// b.Size check alone left open: fileio derives the effective size from the
-// backing file when Size is 0, so a check against b.Size passes
-// unconditionally in exactly that case and the device is exported short.
+// TestUnalignedBackingFileIsRefusedWhenSizeOmitted: without a Size the device
+// takes the length of its backing file.
 func TestUnalignedBackingFileIsRefusedWhenSizeOmitted(t *testing.T) {
 	root := t.TempDir()
 	b := testBackstore()
@@ -86,22 +76,10 @@ func TestUnalignedBackingFileIsRefusedWhenSizeOmitted(t *testing.T) {
 	}
 }
 
-// TestFlooredSizeAgainstUnflooredLiveObjectIsNotAShrink is the regression test
-// for a crash loop introduced by the FIX for an earlier crash loop.
-//
-// The kernel stores and reports fd_dev_size verbatim. MEASURED on Azure Linux
-// 3.0, kernel 6.6.144.1: a backstore created with fd_dev_size=1000000 reports
-// "Size: 1000000" in its info line, even though it serves only the 1953 whole
-// 512-byte blocks it can address and drops the trailing 64 bytes.
-//
-// So a caller that correctly floors a legacy capacity before asking for it --
-// which is what appliance.desiredLIO now does -- presents 999936 against a
-// live object reporting 1000000. Comparing raw, that is a shrink, and the
-// reconcile fails: applianced then crash-loops against a completely healthy
-// tree, on the ordinary upgrade path of "new binary, systemctl restart, no
-// reboot", for exactly the legacy volumes the alignment work was written for.
-//
-// The two figures describe the same device. Compare floored.
+// TestFlooredSizeAgainstUnflooredLiveObjectIsNotAShrink: the kernel reports
+// fd_dev_size as it was written. Measured on Azure Linux 3.0, kernel 6.6.144.1:
+// a backstore created with 1000000 reports "Size: 1000000", and serves the 1953
+// whole blocks in it, 999936 bytes. Both figures describe the same device.
 func TestFlooredSizeAgainstUnflooredLiveObjectIsNotAShrink(t *testing.T) {
 	root := t.TempDir()
 	b := testBackstore()
@@ -110,30 +88,28 @@ func TestFlooredSizeAgainstUnflooredLiveObjectIsNotAShrink(t *testing.T) {
 	stageBackstoreDir(t, root, b)
 	fs := configfs.New(root)
 
-	// An existing, enabled object as an older build left it: the unfloored
-	// figure, verbatim, exactly as the kernel renders it.
+	// Enabled with an unaligned size, which the kernel reports unrounded.
 	for _, kv := range [][2]string{{"1", "enable"}, {b.Dev, "udev_path"}} {
-		if err := fs.WriteAttr(kv[0], append(b.objPath(), kv[1])...); err != nil {
+		if err := stageAttr(fs, kv[0], append(b.objPath(), kv[1])...); err != nil {
 			t.Fatal(err)
 		}
 	}
-	if err := fs.WriteAttr("TCM FILEIO ID: 0  File: "+b.Dev+"  Size: 1000001  Mode: O_DSYNC",
+	if err := stageAttr(fs, "TCM FILEIO ID: 0  File: "+b.Dev+"  Size: 1000001  Mode: O_DSYNC",
 		append(b.objPath(), "info")...); err != nil {
 		t.Fatal(err)
 	}
-	if err := fs.WriteAttr("512", append(b.objPath(), "attrib", "block_size")...); err != nil {
+	if err := stageAttr(fs, "512", append(b.objPath(), "attrib", "block_size")...); err != nil {
 		t.Fatal(err)
 	}
 
 	if _, err := New(fs).Apply(Config{Backstores: []Backstore{b}}); err != nil {
 		t.Fatalf("a floored size against a live object reporting the unfloored one must be "+
-			"treated as converged -- both describe the same device, and failing here "+
-			"crash-loops the daemon on upgrade: %v", err)
+			"treated as converged, as both describe the same device: %v", err)
 	}
 }
 
-// TestGenuineShrinkIsStillRefused: the floor tolerance must not swallow a real
-// shrink, which would silently shorten a device an initiator has mounted.
+// TestGenuineShrinkIsStillRefused: a shrink would cut short a device that an
+// initiator has mounted.
 func TestGenuineShrinkIsStillRefused(t *testing.T) {
 	root := t.TempDir()
 	b := testBackstore()
@@ -143,15 +119,15 @@ func TestGenuineShrinkIsStillRefused(t *testing.T) {
 	fs := configfs.New(root)
 
 	for _, kv := range [][2]string{{"1", "enable"}, {b.Dev, "udev_path"}} {
-		if err := fs.WriteAttr(kv[0], append(b.objPath(), kv[1])...); err != nil {
+		if err := stageAttr(fs, kv[0], append(b.objPath(), kv[1])...); err != nil {
 			t.Fatal(err)
 		}
 	}
-	if err := fs.WriteAttr("TCM FILEIO ID: 0  File: "+b.Dev+"  Size: 1048576  Mode: O_DSYNC",
+	if err := stageAttr(fs, "TCM FILEIO ID: 0  File: "+b.Dev+"  Size: 1048576  Mode: O_DSYNC",
 		append(b.objPath(), "info")...); err != nil {
 		t.Fatal(err)
 	}
-	if err := fs.WriteAttr("512", append(b.objPath(), "attrib", "block_size")...); err != nil {
+	if err := stageAttr(fs, "512", append(b.objPath(), "attrib", "block_size")...); err != nil {
 		t.Fatal(err)
 	}
 
@@ -164,10 +140,8 @@ func TestGenuineShrinkIsStillRefused(t *testing.T) {
 	}
 }
 
-// TestUnalignedSizeRefusedWhenNoBlockSizeStated: the kernel uses 512 whether or
-// not the attribute was set, so "no geometry stated" is not "no geometry" --
-// reading the attribute and skipping the check when absent made this a check
-// that quietly did nothing for any caller that did not set it.
+// TestUnalignedSizeRefusedWhenNoBlockSizeStated: the kernel uses 512 if
+// block_size is not set.
 func TestUnalignedSizeRefusedWhenNoBlockSizeStated(t *testing.T) {
 	root := t.TempDir()
 	b := testBackstore()
@@ -182,5 +156,110 @@ func TestUnalignedSizeRefusedWhenNoBlockSizeStated(t *testing.T) {
 	}
 	if !strings.Contains(err.Error(), "multiple of block_size") {
 		t.Errorf("error must explain the alignment problem, got %v", err)
+	}
+}
+
+// A caller need not state block_size, so growth is checked against the live one.
+func TestGrowIsCheckedAgainstTheLiveBlockSize(t *testing.T) {
+	fs, b := stageLiveBackstore(t, "O_DSYNC")
+	if err := stageAttr(fs, "4096", append(b.objPath(), "attrib", "block_size")...); err != nil {
+		t.Fatal(err)
+	}
+	b.Size += 512
+	if _, err := New(fs).Apply(Config{Backstores: []Backstore{b}}); err != nil {
+		t.Errorf("a size that serves the same 4096-byte blocks: %v", err)
+	}
+	b.Size += 4096
+	if _, err := New(fs).Apply(Config{Backstores: []Backstore{b}}); KindOf(err) != KindInvalidSpec {
+		t.Errorf("grow to a partial 4096-byte block = %v, want an invalid-spec error", err)
+	}
+}
+
+// The kernel answers reads past the end of a short file with zeros and a good
+// status. A sparse file of the right length has nothing missing.
+func TestSizePastTheEndOfTheFileIsRefused(t *testing.T) {
+	const size = 1 << 20
+	for _, tc := range []struct {
+		name   string
+		length int64
+		ok     bool
+	}{{"short", size - 512, false}, {"sparse", size, true}} {
+		dev := filepath.Join(t.TempDir(), "disk.img")
+		if err := os.WriteFile(dev, nil, 0o644); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.Truncate(dev, tc.length); err != nil {
+			t.Fatal(err)
+		}
+
+		root := t.TempDir()
+		b := testBackstore()
+		b.Dev = dev
+		stageBackstoreDir(t, root, b)
+		_, err := m0(root).Apply(Config{Backstores: []Backstore{b}})
+		if ok := err == nil; ok != tc.ok || !ok && KindOf(err) != KindInvalidSpec {
+			t.Errorf("%s: create = %v, want success %v", tc.name, err, tc.ok)
+		}
+
+		fs, b := stageLiveBackstore(t, "O_DSYNC")
+		b.Dev = dev
+		for attr, v := range map[string]string{
+			"udev_path": dev,
+			"info":      "TCM FILEIO ID: 0  File: " + dev + "  Size: 524288  Mode: O_DSYNC Async: 0",
+		} {
+			if err := stageAttr(fs, v, append(b.objPath(), attr)...); err != nil {
+				t.Fatal(err)
+			}
+		}
+		_, err = New(fs).Apply(Config{Backstores: []Backstore{b}})
+		if ok := err == nil; ok != tc.ok || !ok && KindOf(err) != KindInvalidSpec {
+			t.Errorf("%s: grow = %v, want success %v", tc.name, err, tc.ok)
+		}
+	}
+}
+
+// The kernel opens a fileio path with O_CREAT, so an explicit size must not let
+// a missing file through: it would be exported as a new, empty device.
+func TestCreateRefusesUnusableBacking(t *testing.T) {
+	for _, tc := range []struct {
+		name string
+		typ  BackstoreType
+		dev  string
+	}{
+		{"missing", FileIO, filepath.Join(t.TempDir(), "gone.img")},
+		{"directory", FileIO, t.TempDir()},
+		{"iblock on a file", IBlock, testDev},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			b := testBackstore()
+			b.Type, b.Dev = tc.typ, tc.dev
+			root := t.TempDir()
+			if err := os.Mkdir(filepath.Join(root, "core"), 0o755); err != nil {
+				t.Fatal(err)
+			}
+			_, err := m0(root).Apply(Config{Backstores: []Backstore{b}})
+			if KindOf(err) != KindInvalidSpec {
+				t.Fatalf("Apply = %v, want an invalid-spec error", err)
+			}
+			if exists(t, root, b.hbaPath()...) {
+				t.Error("the refused backstore left an HBA directory behind")
+			}
+		})
+	}
+}
+
+func TestGrowRefusesMissingBacking(t *testing.T) {
+	fs, b := stageLiveBackstore(t, "O_DSYNC")
+	b.Dev = filepath.Join(t.TempDir(), "gone.img")
+	if err := stageAttr(fs, b.Dev, append(b.objPath(), "udev_path")...); err != nil {
+		t.Fatal(err)
+	}
+	// Steady state must not depend on the path: the kernel holds the file open.
+	if _, err := New(fs).Apply(Config{Backstores: []Backstore{b}}); err != nil {
+		t.Fatalf("unchanged size: %v", err)
+	}
+	b.Size *= 2
+	if _, err := New(fs).Apply(Config{Backstores: []Backstore{b}}); KindOf(err) != KindInvalidSpec {
+		t.Fatalf("grow = %v, want an invalid-spec error", err)
 	}
 }

@@ -1,35 +1,46 @@
+// Package setup prepares a host to run applianced, and checks whether it is ready.
+//
+// Unlike the daemon, it runs external commands (modprobe, mkfs.xfs, systemctl).
 package setup
 
 import (
-	"embed"
+	"bytes"
+	_ "embed"
 	"errors"
 	"fmt"
 	"io"
 	"os"
 	"os/exec"
 	"path/filepath"
+	"regexp"
 	"slices"
 	"strings"
+
+	"github.com/cwedgwood/glitr/lio"
+	"github.com/cwedgwood/glitr/lio/configfs"
 )
 
-//go:embed assets/modules-load.conf assets/applianced.service
-var assets embed.FS
+//go:embed assets/modules-load.conf
+var modulesLoad string
+
+//go:embed assets/applianced.service
+var serviceUnit string
 
 // SetupOptions configures setup-system.
 type SetupOptions struct {
-	DataRoot   string // where the XFS data disk is mounted (e.g. /var/lib/glitr)
+	DataRoot   string // where the XFS data disk is mounted (default /var/lib/glitr)
 	DataDisk   string // block device to format XFS + mount at DataRoot (optional)
-	Force      bool   // allow mkfs over a device that already has a filesystem
+	Force      bool   // allow mkfs over a device that already holds data
 	ForceMount bool   // allow mounting the data disk over a NON-EMPTY data root
 	Enable     bool   // enable + start applianced.service at the end
 	Out        io.Writer
 }
 
-// SetupSystem idempotently prepares the host to run applianced: loads the LIO
-// modules (and persists them), mounts configfs, creates the db_root and iSCSI
-// fabric group, masks the conflicting targetcli units, optionally formats and
-// mounts an XFS data disk, and installs the systemd unit. Supported on
-// Debian/Ubuntu and Azure Linux; refuses on an unrecognised distro.
+// SetupSystem prepares the host to run applianced: it loads the LIO modules, now
+// and at boot, mounts configfs, masks targetcli's units, formats and mounts the
+// data disk if one is given, prepares the directory for saved reservations and
+// installs the systemd unit. It refuses distributions that installXFS doesn't
+// have. It can be repeated.
 func SetupSystem(opts SetupOptions) error {
 	if opts.Out == nil {
 		opts.Out = os.Stdout
@@ -37,60 +48,54 @@ func SetupSystem(opts SetupOptions) error {
 	if os.Geteuid() != 0 {
 		return fmt.Errorf("setup-system must run as root")
 	}
-	d := Detect()
-	if !d.Supported() {
-		return fmt.Errorf("setup-system does not support %q (%s); supported: debian, ubuntu, azurelinux", d.ID, d.Pretty)
+	if id := distroID(); installXFS[id] == "" {
+		return fmt.Errorf("setup-system does not support %q; supported: debian, ubuntu, azurelinux", id)
 	}
 	step := func(format string, a ...any) { fmt.Fprintf(opts.Out, "==> "+format+"\n", a...) }
+
+	// Everything that can refuse the request does so before the host changes.
+	if opts.DataRoot == "" {
+		opts.DataRoot = defaultDataRoot
+	}
+	opts.DataRoot = filepath.Clean(opts.DataRoot)
+	if err := checkDataRoot(opts.DataRoot); err != nil {
+		return err
+	}
+	if err := checkEnvRoot(envFile, opts.DataRoot); err != nil {
+		return err
+	}
+	if err := refuseConflicts(); err != nil {
+		return err
+	}
 
 	// 1. Load the LIO modules now, and persist them for boot.
 	step("loading kernel LIO modules: %s", strings.Join(lioModules, " "))
 	for _, m := range lioModules {
-		if !moduleLoaded(m) {
-			if err := run("modprobe", m); err != nil {
-				return fmt.Errorf("modprobe %s: %w (install: %s)", m, err, d.InstallHint(d.Pkg("lio-modules")))
-			}
-		}
-	}
-	if err := installAsset("assets/modules-load.conf", "/etc/modules-load.d/glitr.conf", 0o644); err != nil {
-		return err
-	}
-
-	// 2. configfs (systemd usually auto-mounts it; make sure).
-	if !mounted(configfsRoot()) {
-		step("mounting configfs at %s", configfsRoot())
-		if err := os.MkdirAll(configfsRoot(), 0o755); err != nil {
+		if _, err := run("modprobe", m); err != nil {
 			return err
 		}
-		if err := run("mount", "-t", "configfs", "none", configfsRoot()); err != nil {
-			return fmt.Errorf("mount configfs: %w", err)
-		}
 	}
-
-	// 3. db_root and the makable iSCSI fabric group (not auto-created).
-	//
-	// db_root/pr is where LIO persists SCSI-3 Persistent Reservation APTPL
-	// metadata (aptpl_<wwn>). The kernel does NOT create it: filp_open fails
-	// and the PR OUT is answered with NOT READY / "Logical unit communication
-	// failure" even though the registration is applied in memory, so
-	// reservations silently do not survive a target restart.
-	step("creating /var/target (+pr) and %s/iscsi", configfsTarget)
-	if err := os.MkdirAll("/var/target/pr", 0o755); err != nil {
+	if err := writeFile("/etc/modules-load.d/glitr.conf", modulesLoad); err != nil {
 		return err
 	}
-	if err := os.MkdirAll(configfsTarget+"/iscsi", 0o755); err != nil {
-		return fmt.Errorf("mkdir %s/iscsi: %w (are the LIO modules loaded?)", configfsTarget, err)
+
+	// 2. The unit that applianced.service requires. It is a no-op once mounted.
+	if _, err := run("systemctl", "start", "sys-kernel-config.mount"); err != nil {
+		return err
 	}
 
-	// 4. Mask the targetcli boot writers (idempotent; harmless if absent).
+	// 3. Mask the targetcli boot writers.
 	step("masking conflicting targetcli units")
-	_ = run("systemctl", append([]string{"mask"}, conflictingUnits...)...)
+	if err := maskTargetcli(); err != nil {
+		return err
+	}
 
-	// 5. Data disk (optional): format XFS + mount + persist in fstab.
-	if opts.DataRoot != "" {
-		if err := os.MkdirAll(opts.DataRoot, 0o755); err != nil {
-			return err
-		}
+	// 4. Data disk (optional): format XFS + mount + persist in fstab.
+	if err := os.MkdirAll(opts.DataRoot, 0o755); err != nil {
+		return err
+	}
+	if err := refuseLinks(opts.DataRoot); err != nil {
+		return err
 	}
 	if opts.DataDisk != "" {
 		if err := setupDataDisk(step, opts); err != nil {
@@ -98,142 +103,227 @@ func SetupSystem(opts SetupOptions) error {
 		}
 	}
 
+	// 5. After the data disk, which could hold it. An installed unit means that
+	// setup got past this before.
+	_, err := os.Stat(unitFile)
+	if err := prepareReservations(step, lio.New(configfs.Default()), os.IsNotExist(err)); err != nil {
+		return err
+	}
+
 	// 6. Install the systemd unit + a default env file.
-	step("installing systemd unit /etc/systemd/system/applianced.service")
-	if err := installAsset("assets/applianced.service", "/etc/systemd/system/applianced.service", 0o644); err != nil {
+	step("installing systemd unit %s", unitFile)
+	if err := writeFile(unitFile, serviceUnit); err != nil {
 		return err
 	}
-	if err := writeEnvFile(opts); err != nil {
+	// Without its mount, applianced would serve the directory underneath.
+	if err := writeFile(unitFile+".d/10-datamount.conf",
+		"# installed by `applianced setup-system`\n[Unit]\nRequiresMountsFor="+opts.DataRoot+"\n"); err != nil {
 		return err
 	}
-	if err := run("systemctl", "daemon-reload"); err != nil {
+	if err := writeEnvFile(envFile, opts.DataRoot); err != nil {
+		return err
+	}
+	if _, err := run("systemctl", "daemon-reload"); err != nil {
 		return err
 	}
 
 	if opts.Enable {
-		step("enabling + starting applianced.service")
-		if err := run("systemctl", "enable", "--now", "applianced.service"); err != nil {
+		if err := refuseConflicts(); err != nil { // one could have started meanwhile
 			return err
 		}
+		step("enabling + starting applianced.service")
+		if _, err := run("systemctl", "enable", "--now", "applianced.service"); err != nil {
+			return err
+		}
+		step("started — check that it serves with: applianced preflight -runtime")
 	} else {
 		step("done — start with: systemctl enable --now applianced")
 	}
 	return nil
 }
 
-// setupDataDisk formats (if empty or --force) and mounts the data disk, and
-// adds an fstab entry so the mount survives reboot.
-func setupDataDisk(step func(string, ...any), opts SetupOptions) error {
-	dev, root := opts.DataDisk, opts.DataRoot
-	d := Detect()
-	if err := d.ensureTool(step, "mkfs.xfs", d.Pkg("xfsprogs")); err != nil {
-		return err
-	}
-	fstype, ferr := blkidValue(dev, "TYPE")
-	if ferr != nil && !opts.Force {
-		return fmt.Errorf("cannot probe %s for an existing filesystem: %w (use -force to format anyway)", dev, ferr)
-	}
-	switch {
-	case fstype == "xfs":
-		step("data disk %s already XFS; keeping it", dev)
-	case fstype == "" || opts.Force:
-		step("formatting %s as XFS", dev)
-		if err := run("mkfs.xfs", "-f", dev); err != nil {
-			return fmt.Errorf("mkfs.xfs %s: %w", dev, err)
-		}
-	default:
-		return fmt.Errorf("%s already has a %s filesystem; refusing to format (use -force to override)", dev, fstype)
-	}
-	if !mounted(root) {
-		if err := checkMountTarget(root, dev, opts.ForceMount); err != nil {
-			return err
-		}
-		step("mounting %s at %s", dev, root)
-		if err := run("mount", dev, root); err != nil {
-			return fmt.Errorf("mount %s %s: %w", dev, root, err)
-		}
-	} else if src := mountSource(root); src != "" && src != dev {
-		// Something else is already mounted here. Writing an fstab entry for
-		// the requested device would silently switch the appliance to a
-		// different filesystem on the next boot.
-		return fmt.Errorf("%s is already mounted from %s, not %s; refusing to write an fstab entry "+
-			"that would change it on next boot", root, src, dev)
-	}
-	// Persist in fstab by UUID.
-	//
-	// nofail, because a data disk that does not appear must not take the whole
-	// machine to an emergency shell. `defaults` makes the entry part of
-	// local-fs.target, so a missing or reformatted disk fails the target, and
-	// systemd drops to a root password prompt on the console -- on a headless
-	// appliance that is indistinguishable from a dead machine, and it is
-	// reachable by ordinary means: replacing the disk, or repartitioning the
-	// host underneath it (MEASURED, exactly that way, on the lab target).
-	//
-	// The daemon is ordered After= this mount and RequiresMountsFor= it (see
-	// below), so nofail does not mean it starts on the empty directory
-	// underneath: applianced simply does not start, which is the correct
-	// outcome and leaves an operator a machine they can log into to fix it.
-	// x-systemd.device-timeout bounds the wait for a device that never shows
-	// up, rather than hanging boot for the default 90s.
-	uuid, err := blkidValue(dev, "UUID")
-	if err != nil || uuid == "" {
-		return fmt.Errorf("could not read UUID of %s: %v", dev, err)
-	}
-	line := fmt.Sprintf("UUID=%s %s xfs nofail,x-systemd.device-timeout=10s 0 0", uuid, root)
-	replaced, err := ensureFstab(fstabPath, line, root)
+// prepareReservations makes the directory where the kernel saves reservations.
+// Only the kernel can say where: it chose when target_core_mod was loaded.
+//
+// Unless this is the first setup, a missing directory is refused: it can be on a
+// filesystem that isn't mounted, and an empty one says that nothing was reserved.
+func prepareReservations(step func(string, ...any), m *lio.Manager, first bool) error {
+	dbRoot, err := m.DBRoot()
 	if err != nil {
 		return err
 	}
-	if replaced {
-		step("fstab entry written (UUID=%s -> %s)", uuid, root)
-	} else {
-		step("fstab entry already correct (UUID=%s -> %s)", uuid, root)
+	pr := filepath.Dir(lio.APTPLPath(dbRoot, ""))
+	if _, err := os.Stat(pr); err != nil && !first {
+		return fmt.Errorf("this host was set up before, but its saved reservations are missing: %w. "+
+			"Mount what holds them, or create %s if no volume had a reservation", err, pr)
 	}
-	// Order the daemon after this mount so a boot-time race cannot start it on
-	// the underlying (empty) directory before the disk mounts over it.
-	if err := writeMountDropin(root); err != nil {
-		return err
+	step("preparing %s for saved reservations", dbRoot)
+	err = lio.PrepareSavedDir(dbRoot)
+	if errors.Is(err, lio.ErrNotSynchronous) {
+		step("WARNING: a crash can undo the latest reservation change: %v", err)
+		return nil
+	}
+	return err
+}
+
+// refuseConflicts stops setup while another service owns the LIO tree, or would
+// at the next boot. Starting applianced stops such a service, which removes its
+// exports on the way out, so that is the operator's decision.
+func refuseConflicts() error {
+	for _, u := range conflictingUnits {
+		if why, err := conflict(u); err != nil {
+			return err
+		} else if why != "" {
+			return fmt.Errorf("%s %s. Then run setup-system again", u, why)
+		}
 	}
 	return nil
 }
 
-// writeMountDropin installs a systemd drop-in adding RequiresMountsFor for the
-// data root, so applianced is ordered after the data-disk mount at boot.
-func writeMountDropin(root string) error {
-	dir := "/etc/systemd/system/applianced.service.d"
-	if err := os.MkdirAll(dir, 0o755); err != nil {
+// maskTargetcli stops targetcli's units from starting again. Masking a unit that
+// is absent works, so a failure means one of them could still start. Masking
+// does not stop one that started since the first check, so look again.
+func maskTargetcli() error {
+	if _, err := run("systemctl", append([]string{"mask"}, targetcliUnits...)...); err != nil {
 		return err
 	}
-	content := "# installed by `applianced setup-system -data-disk`\n" +
-		"[Unit]\nRequiresMountsFor=" + root + "\n"
-	return os.WriteFile(filepath.Join(dir, "10-datamount.conf"), []byte(content), 0o644)
+	return refuseConflicts()
 }
 
-// checkMountTarget refuses to mount dev over a data root that already holds
-// something, unless explicitly overridden.
-//
-// Mounting over a non-empty directory HIDES its contents rather than deleting
-// them, which to an operator is indistinguishable from data loss: the volumes
-// are gone from every listing, and the only way back is to unmount. It bites in
-// the out-of-order path -- bare setup, create volumes, then add -data-disk
-// later. The recommended order (data disk at setup, before any volume exists)
-// never reaches it.
-//
-// Deliberately NOT tied to -force: -force authorises wiping the DEVICE, which
-// is a different decision from hiding an existing data root behind a new mount.
-// Conflating them would disable this guard in exactly the aggressive-
-// reprovision case it exists for. -force-mount is the explicit override.
-//
-// Split out from SetupSystem so it can be tested: SetupSystem needs root, a
-// spare block device and a distro package manager, so nothing exercised this
-// guard, and an unreadable directory returning nil here would have been
-// invisible.
+// setupDataDisk formats the data disk if it is blank (or opts.Force), mounts
+// it, and adds an fstab entry so the mount survives reboot.
+func setupDataDisk(step func(string, ...any), opts SetupOptions) error {
+	dev, root := opts.DataDisk, opts.DataRoot
+	if _, err := exec.LookPath("mkfs.xfs"); err != nil {
+		step("installing xfsprogs for mkfs.xfs")
+		if _, err := run("sh", "-c", installXFS[distroID()]); err != nil {
+			return err
+		}
+	}
+	src, err := checkMountPoint(opts)
+	if err != nil {
+		return err
+	}
+	if err := formatDataDisk(step, dev, opts.Force); err != nil {
+		return err
+	}
+	if src == "" {
+		step("mounting %s at %s", dev, root)
+		if _, err := run("mount", dev, root); err != nil {
+			return err
+		}
+	}
+	// By UUID, because a device name can change. nofail, because without it a disk
+	// that is missing at boot leaves the host in emergency mode (MEASURED), and the
+	// timeout because systemd otherwise waits 90 s for it. RequiresMountsFor keeps
+	// applianced from starting on the directory underneath.
+	uuid, err := run("blkid", "-s", "UUID", "-o", "value", dev)
+	if err != nil {
+		return err
+	}
+	if uuid = strings.TrimSpace(uuid); uuid == "" {
+		return fmt.Errorf("%s has no filesystem UUID", dev)
+	}
+	step("mounting UUID=%s at %s from /etc/fstab", uuid, root)
+	return addFstab("/etc/fstab", "UUID="+uuid, root)
+}
+
+// refuseLinks refuses a data root reached through a symbolic link: the mount
+// table and systemd's mount units have only the real path.
+func refuseLinks(root string) error {
+	real, err := filepath.EvalSymlinks(root)
+	if err == nil && real != root {
+		err = fmt.Errorf("data root %s is a link to %s: use that path", root, real)
+	}
+	return err
+}
+
+// checkMountPoint decides whether the data disk may be mounted at the data
+// root, and returns what is mounted there now, "" for nothing. It runs before
+// anything is formatted, so a refusal leaves the disk as it was.
+func checkMountPoint(opts SetupOptions) (string, error) {
+	dev, root := opts.DataDisk, opts.DataRoot
+	src, err := mountAt(root)
+	if err != nil {
+		return "", fmt.Errorf("cannot tell what is mounted at %s: %w", root, err)
+	}
+	if src == "" {
+		return "", checkMountTarget(root, dev, opts.ForceMount)
+	}
+	if !sameDevice(src, dev) {
+		// The next boot would put another filesystem there.
+		return "", fmt.Errorf("%s is already mounted from %s, not %s: unmount it, or run without -data-disk",
+			root, src, dev)
+	}
+	return src, nil
+}
+
+// sameDevice reports whether two paths name one device, so that a
+// /dev/disk/by-id link matches the kernel's name in the mount table.
+func sameDevice(a, b string) bool {
+	ai, aerr := os.Stat(a)
+	bi, berr := os.Stat(b)
+	return aerr == nil && berr == nil && os.SameFile(ai, bi)
+}
+
+// formatDataDisk puts XFS on a blank dev. It keeps a disk that is already XFS,
+// and refuses one carrying any other signature unless force is set.
+func formatDataDisk(step func(string, ...any), dev string, force bool) error {
+	// blkid's TYPE is not enough: it is empty, with exit status 0, for a
+	// partitioned disk.
+	out, err := run("wipefs", "--noheadings", "--output", "TYPE", dev)
+	sigs := strings.Fields(out)
+	if err != nil && !force {
+		return fmt.Errorf("cannot probe %s for existing data: %w (use -force to format anyway)", dev, err)
+	}
+	if len(sigs) == 1 && sigs[0] == "xfs" {
+		step("data disk %s already XFS; keeping it", dev)
+		return nil
+	}
+	if len(sigs) > 0 && !force {
+		return fmt.Errorf("%s already holds data (%s); refusing to format (use -force to override)",
+			dev, strings.Join(sigs, ", "))
+	}
+	if !force {
+		if err := checkBlank(dev); err != nil {
+			return err
+		}
+	}
+	// -f turns off mkfs.xfs's own check for existing data.
+	args := []string{dev}
+	if force {
+		args = []string{"-f", dev}
+	}
+	step("formatting %s as XFS", dev)
+	_, err = run("mkfs.xfs", args...)
+	return err
+}
+
+// checkBlank refuses a disk that doesn't start with zeros: wipefs doesn't know
+// what a program wrote to the disk itself.
+func checkBlank(dev string) error {
+	f, err := os.Open(dev)
+	if err != nil {
+		return err
+	}
+	defer f.Close()
+	start, err := io.ReadAll(io.LimitReader(f, 1<<20))
+	if err != nil {
+		return err
+	}
+	if len(bytes.Trim(start, "\x00")) > 0 {
+		return fmt.Errorf("%s is not blank, though it has no filesystem; refusing to format (use -force to override)", dev)
+	}
+	return nil
+}
+
+// checkMountTarget refuses to mount dev over a data root that holds something,
+// or that it can't read: the volumes there would be hidden, which looks like
+// data loss. -force is about wiping the device, so it doesn't override this.
 func checkMountTarget(root, dev string, forceMount bool) error {
 	entries, err := os.ReadDir(root)
 	switch {
 	case err != nil && !os.IsNotExist(err):
-		// Could not tell. Refuse: "I could not read it" must not take the same
-		// path as "it is empty".
 		return fmt.Errorf("cannot check whether %s is empty before mounting %s: %w "+
 			"(use -force-mount to override)", root, dev, err)
 	case len(entries) > 0 && !forceMount:
@@ -243,185 +333,200 @@ func checkMountTarget(root, dev string, forceMount bool) error {
 	return nil
 }
 
-// ensureTool makes sure `tool` is on PATH, installing pkg via the distro
-// package manager if not. A one-command host-prep flow should not require the
-// operator to pre-install helper packages.
-func (d Distro) ensureTool(step func(string, ...any), tool, pkg string) error {
-	if _, err := exec.LookPath(tool); err == nil {
-		return nil
-	}
-	if pkg == "" {
-		return fmt.Errorf("%s not found and no package known to install it on %s", tool, d.ID)
-	}
-	step("installing %s (provides %s)", pkg, tool)
-	if err := d.installPackages(pkg); err != nil {
-		return fmt.Errorf("install %s: %w (try manually: %s)", pkg, err, d.InstallHint(pkg))
-	}
-	if _, err := exec.LookPath(tool); err != nil {
-		return fmt.Errorf("%s still not found after installing %s", tool, pkg)
-	}
-	return nil
+// installXFS has the command that installs mkfs.xfs, by os-release ID.
+var installXFS = map[string]string{
+	"debian":     "apt-get update; apt-get install -y xfsprogs",
+	"ubuntu":     "apt-get update; apt-get install -y xfsprogs",
+	"azurelinux": "tdnf install -y xfsprogs",
+	"mariner":    "tdnf install -y xfsprogs",
 }
 
-// installPackages installs pkgs with the distro's package manager.
-func (d Distro) installPackages(pkgs ...string) error {
-	switch d.ID {
-	case "debian", "ubuntu":
-		_ = run("apt-get", "update") // best-effort refresh; ignore transient failures
-		return run("apt-get", append([]string{"install", "-y"}, pkgs...)...)
-	case "azurelinux", "mariner":
-		return run("tdnf", append([]string{"install", "-y"}, pkgs...)...)
-	default:
-		return fmt.Errorf("no package manager known for %s", d.ID)
+// distroID returns the ID in /etc/os-release, "" if there is none.
+func distroID() string {
+	data, _ := os.ReadFile("/etc/os-release")
+	for line := range strings.Lines(string(data)) {
+		if id, ok := strings.CutPrefix(line, "ID="); ok {
+			return strings.Trim(id, "\"'\n")
+		}
 	}
+	return ""
 }
 
-// --- helpers ---
-
-// command builds a command for an external program with the C locale forced,
-// so anything it prints is the same text on every host.
+// run returns what a command wrote to stdout. An error has all that it wrote.
 //
-// Measured, rather than assumed: on a host with fr_FR.UTF-8 generated, parted
-// and xfs_repair
-// render strerror in the host language while ip and systemctl do not, because
-// glibc only translates once a program calls setlocale(LC_ALL, ""). Which
-// tools do is not knowable from here and changes between distributions, so the
-// locale is pinned rather than surveyed.
-//
-// This is what makes generating a locale on appliance hosts unnecessary:
-// unitActive compares systemctl's output to the literal "active" and setup's
-// failures quote a tool's diagnostic, and both are now fixed by construction
-// instead of by how the host happens to be provisioned.
-//
-// LANGUAGE is cleared too -- it is a gettext extension that overrides LC_ALL
-// for message translation, so clearing LC_ALL alone is not enough.
-func command(name string, args ...string) *exec.Cmd {
+// The locale is fixed because callers read the output. LANGUAGE overrides
+// LC_ALL for messages, in gettext.
+func run(name string, args ...string) (string, error) {
 	c := exec.Command(name, args...)
 	c.Env = append(os.Environ(), "LC_ALL=C", "LANGUAGE=")
-	return c
+	var stderr strings.Builder
+	c.Stderr = &stderr
+	out, err := c.Output()
+	if err != nil {
+		err = fmt.Errorf("%s: %w: %s", strings.Join(c.Args, " "), err, strings.TrimSpace(string(out)+stderr.String()))
+	}
+	return string(out), err
 }
 
-func run(name string, args ...string) error {
-	cmd := command(name, args...)
-	if out, err := cmd.CombinedOutput(); err != nil {
-		return fmt.Errorf("%s %s: %v: %s", name, strings.Join(args, " "), err, strings.TrimSpace(string(out)))
+func writeFile(path, content string) error {
+	if err := os.MkdirAll(filepath.Dir(path), 0o755); err != nil {
+		return err
+	}
+	return os.WriteFile(path, []byte(content), 0o644)
+}
+
+const (
+	unitFile        = "/etc/systemd/system/applianced.service"
+	envFile         = "/etc/glitr/applianced.env"
+	defaultDataRoot = "/var/lib/glitr" // applianced serve's own default
+)
+
+// checkDataRoot refuses a cleaned root that the env file, the systemd drop-in or
+// fstab might read as something else, and "/".
+func checkDataRoot(root string) error {
+	if !regexp.MustCompile(`^/[A-Za-z0-9._/-]+$`).MatchString(root) {
+		return fmt.Errorf("data root %q: want an absolute path of letters, digits, '.', '_' and '-'", root)
 	}
 	return nil
 }
 
-func installAsset(assetPath, dst string, mode os.FileMode) error {
-	data, err := assets.ReadFile(assetPath)
-	if err != nil {
-		return err
-	}
-	if err := os.MkdirAll(filepath.Dir(dst), 0o755); err != nil {
-		return err
-	}
-	return os.WriteFile(dst, data, mode)
-}
-
-func writeEnvFile(opts SetupOptions) error {
-	root := opts.DataRoot
-	if root == "" {
-		root = "/var/lib/glitr"
-	}
-	// Default args; the operator edits this file to tune iqn/portals/listen.
-	env := fmt.Sprintf("# glitr applianced flags (edit to taste; the REST API is unauthenticated)\nGLITR_ARGS=-root %s -listen 127.0.0.1:8080\n", root)
-	if err := os.MkdirAll("/etc/glitr", 0o755); err != nil {
-		return err
-	}
-	// Do not clobber an existing operator-tuned env file.
-	if _, err := os.Stat("/etc/glitr/applianced.env"); err == nil {
+// checkEnvRoot refuses a data root other than the one an existing env file
+// gives the service. Setup never rewrites that file, so going on would prepare
+// one directory while applianced served another.
+func checkEnvRoot(path, root string) error {
+	data, err := os.ReadFile(path)
+	if os.IsNotExist(err) {
 		return nil
 	}
-	return os.WriteFile("/etc/glitr/applianced.env", []byte(env), 0o644)
-}
-
-// blkidValue returns a blkid field (TYPE, UUID) for dev. A field that is
-// simply unset (blkid exit status 2, "nothing detected") yields ("", nil); a
-// genuine probe failure (blkid missing, I/O/permission error) yields a
-// non-nil error — so a caller never mistakes "could not probe" for "no
-// filesystem" and force-formats a disk that actually holds data.
-func blkidValue(dev, field string) (string, error) {
-	out, err := command("blkid", "-s", field, "-o", "value", dev).Output()
 	if err != nil {
-		var ee *exec.ExitError
-		if errors.As(err, &ee) && ee.ExitCode() == 2 {
-			return "", nil // blkid: nothing detected for this field
-		}
-		return "", fmt.Errorf("blkid %s %s: %w", field, dev, err)
+		return fmt.Errorf("cannot tell which data root applianced uses: %w", err)
 	}
-	return strings.TrimSpace(string(out)), nil
+	got, ok := envRoot(string(data))
+	if !ok {
+		return fmt.Errorf("cannot tell which data root applianced uses: write GLITR_ARGS in %s once, on one line, "+
+			"with quotes only around the whole value, and nothing there with a backslash or over several lines", path)
+	}
+	if got != root {
+		return fmt.Errorf("%s runs applianced with data root %s, not %s; "+
+			"edit GLITR_ARGS there, or pass -root %s", path, got, root, got)
+	}
+	return nil
 }
 
-// fstabPath is the file ensureFstab converges. A constant rather than a
-// literal so tests can exercise the real function against a temp file: the
-// duplicate-entry bug below shipped precisely because this code could only be
-// tested by running it as root on a real machine, so it never was.
-const fstabPath = "/etc/fstab"
-
-// ensureFstab makes /etc/fstab describe exactly one entry for mountpoint,
-// replacing any stale entry for the same path and reporting whether it
-// changed anything.
-//
-// Keying on the MOUNT POINT rather than the UUID is deliberate, and the
-// distinction is not academic. This used to skip only when it found the same
-// UUID, so re-running against a reformatted disk -- which necessarily has a
-// new UUID -- appended a second entry for the same mount point while the
-// first still named a filesystem that no longer existed. systemd generates
-// one mount unit per mount point, so two entries for one path is never right:
-// it logs a duplicate and takes one, and the machine's behaviour then depends
-// on which. MEASURED on the lab target 2026-08-08, where a reset data disk
-// left `UUID=736e1872-... /var/lib/glitr` behind, var-lib-glitr.mount failed,
-// and applianced failed with it reporting only "Dependency failed" -- naming
-// neither fstab nor the disk.
-//
-// Comments and unrelated entries are preserved byte-for-byte. Only lines
-// whose mount-point field matches are removed.
-func ensureFstab(path, line, mountpoint string) (changed bool, err error) {
-	data, err := os.ReadFile(path)
-	if err != nil && !os.IsNotExist(err) {
-		return false, err
+// envRoot returns the data root in env, a systemd environment file. It knows only
+// the form in checkEnvRoot's message, and reports whether env has it.
+func envRoot(env string) (root string, ok bool) {
+	root = defaultDataRoot
+	if strings.ContainsAny(env, "\\\r") {
+		return "", false
 	}
-	var keep []string
-	var found bool
-	for l := range strings.SplitSeq(string(data), "\n") {
-		if t := strings.TrimSpace(l); t == "" || strings.HasPrefix(t, "#") {
-			keep = append(keep, l)
+	seen := false
+	for line := range strings.Lines(env) {
+		line = strings.TrimSpace(line)
+		if strings.HasPrefix(line, "#") || strings.HasPrefix(line, ";") {
 			continue
 		}
-		f := strings.Fields(l)
-		if len(f) >= 2 && f[1] == mountpoint {
-			found = true
-			if strings.Join(f, " ") == line {
-				keep = append(keep, l) // already exactly right
+		if strings.Count(line, `"`)%2 != 0 || strings.Count(line, "'")%2 != 0 {
+			return "", false // a value that goes on, so the next line isn't an assignment
+		}
+		if !strings.Contains(line, "GLITR_ARGS") {
+			continue
+		}
+		val, ok := strings.CutPrefix(line, "GLITR_ARGS=")
+		if n := len(val); n > 1 && val[0] == val[n-1] && strings.ContainsAny(val[:1], `"'`) {
+			val = val[1 : n-1]
+		}
+		if !ok || seen || strings.ContainsAny(val, `"'`) {
+			return "", false
+		}
+		seen = true
+		args := strings.Fields(val)
+		for i, a := range args {
+			name, val, hasVal := strings.Cut(a, "=")
+			if name != "-root" && name != "--root" {
 				continue
 			}
-			continue // stale or differing: drop it, the new line replaces it
+			if !hasVal && i+1 < len(args) {
+				val = args[i+1]
+			}
+			root = val
 		}
-		keep = append(keep, l)
 	}
-	if found && slices.Contains(keep, line) {
-		return false, nil
-	}
-	// Trailing empty element from a final newline: put the entry before it so
-	// the file keeps exactly one terminating newline.
-	if n := len(keep); n > 0 && strings.TrimSpace(keep[n-1]) == "" {
-		keep = slices.Insert(keep, n-1, line)
-	} else {
-		keep = append(keep, line, "")
-	}
-	out := strings.Join(keep, "\n")
+	return filepath.Clean(root), true
+}
 
-	// Write via a temp file + rename so a crash cannot leave a truncated
-	// fstab, which would cost the machine its root mount options at best.
-	tmp := path + ".glitr.tmp"
-	if err := os.WriteFile(tmp, []byte(out), 0o644); err != nil {
-		return false, err
+// writeEnvFile installs default flags. An existing file holds the operator's
+// own settings and is left alone.
+func writeEnvFile(path, root string) error {
+	if _, err := os.Stat(path); err == nil || !os.IsNotExist(err) {
+		return err
 	}
-	if err := os.Rename(tmp, path); err != nil {
-		os.Remove(tmp)
-		return false, err
+	return writeFile(path, "# glitr applianced flags (edit to taste; the REST API is unauthenticated)\n"+
+		"GLITR_ARGS=-root "+root+" -listen 127.0.0.1:8080\n")
+}
+
+// addFstab makes the fstab at path mount src at root. It keeps an entry that does,
+// with its options, as long as it is writable and has nofail. It refuses any other for root:
+// systemd makes one mount unit for each mount point, so a second entry leaves
+// which one wins to chance, and removing it is the operator's decision.
+func addFstab(path, src, root string) error {
+	want := src + " " + root + " xfs nofail,x-systemd.device-timeout=10s 0 0"
+	data, err := os.ReadFile(path)
+	if err != nil && !os.IsNotExist(err) {
+		return err
 	}
-	return true, nil
+	found := false
+	for line := range strings.Lines(string(data)) {
+		f := strings.Fields(line)
+		if len(f) < 2 || strings.HasPrefix(f[0], "#") || filepath.Clean(f[1]) != root {
+			continue
+		}
+		ok := f[0] == src && len(f) >= 4 && f[2] == "xfs"
+		if ok {
+			o := strings.Split(f[3], ",")
+			ok = slices.Contains(o, "nofail") && !slices.Contains(o, "ro")
+		}
+		if !ok {
+			return fmt.Errorf("%s has another entry for %s: %q. Replace it with %q, then run setup-system again",
+				path, root, strings.TrimSpace(line), want)
+		}
+		found = true
+	}
+	if found {
+		return nil
+	}
+	if len(data) > 0 && !strings.HasSuffix(string(data), "\n") {
+		want = "\n" + want
+	}
+	f, err := os.OpenFile(path, os.O_APPEND|os.O_CREATE|os.O_WRONLY, 0o644)
+	if err != nil {
+		return err
+	}
+	_, err = f.WriteString(want + "\n")
+	if err = errors.Join(err, f.Sync()); err != nil {
+		err = errors.Join(err, f.Truncate(int64(len(data)))) // half a line can stop the boot
+	}
+	return errors.Join(err, f.Close())
+}
+
+var mountInfo = "/proc/self/mountinfo" // replaced in tests
+
+// mountAt returns what is mounted at path, "" for nothing: a device, followed by
+// the directory of it that appears there if that isn't the top, as with a bind
+// mount. The last entry for path is the one that is seen.
+func mountAt(path string) (string, error) {
+	data, err := os.ReadFile(mountInfo)
+	if err != nil {
+		return "", err
+	}
+	src := ""
+	for line := range strings.Lines(string(data)) {
+		// id parent major:minor root mountpoint options... - type source options
+		mount, fs, _ := strings.Cut(line, " - ")
+		m, f := strings.Fields(mount), strings.Fields(fs)
+		if len(m) >= 5 && len(f) >= 2 && m[4] == path {
+			src = f[1] + strings.TrimSuffix(m[3], "/")
+		}
+	}
+	return src, nil
 }

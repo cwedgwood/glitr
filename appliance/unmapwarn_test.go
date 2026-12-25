@@ -3,11 +3,13 @@ package appliance
 import (
 	"context"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"net/http"
 	"net/http/httptest"
 	"os"
 	"path/filepath"
+	"slices"
 	"strings"
 	"testing"
 
@@ -60,9 +62,6 @@ func stageHolderAt(t *testing.T, holder string) (*Coordinator, Object, string) {
 		{ObjectUUID: v.UUID, HostUUID: hHolder, LUN: 1},
 		{ObjectUUID: v.UUID, HostUUID: hOther, LUN: 1},
 	}
-	// Seeded so the index is deterministic: exportIndex allocates while
-	// ranging a map, so leaving it empty makes which object gets 0 a coin
-	// flip -- and a flaky fixture is worse than a weak one.
 	c.st.Exports = map[string]int{other.UUID: 0, v.UUID: 1}
 
 	// Stage the tree where the reconcile would actually have built it, rather
@@ -93,227 +92,264 @@ func stageHolderAt(t *testing.T, holder string) (*Coordinator, Object, string) {
 	if holder != "" {
 		body = "SPC-3 Reservation: iSCSI Initiator: " + holder + ",i,0x00023d000004"
 	}
-	if err := os.WriteFile(filepath.Join(bsDir, "res_holder"), []byte(body+"\n"), 0o644); err != nil {
-		t.Fatal(err)
+	for attr, body := range map[string]string{"res_holder": body, "res_pr_registered_i_pts": "SPC-3 PR Registrations:\nNone"} {
+		if err := os.WriteFile(filepath.Join(bsDir, attr), []byte(body+"\n"), 0o644); err != nil {
+			t.Fatal(err)
+		}
 	}
 	return c, v, root
 }
 
-// TestDetachingTheHolderWarns: the detach still happens -- an operator must be
-// able to unmap a host that may itself be dead -- but it must not happen
-// SILENTLY. Removing the holder's mapped LUN releases the reservation
-// (core_scsi3_free_pr_reg_from_nacl, linux v6.6), so initiators this
-// reservation was fencing can write immediately, and re-attaching does not
-// restore it.
-func TestDetachingTheHolderWarns(t *testing.T) {
-	c, v := stageHolder(t, "iqn.x:holder")
-	got := c.fenceLossWarning(v.UUID, hHolder)
-	if got == "" {
-		t.Fatal("detaching the reservation holder releases the fence and must warn; " +
-			"silence here is how two nodes end up writing to one filesystem")
-	}
-	for _, want := range []string{"RELEASED", "iqn.x:holder", "re-attaching does not restore"} {
-		if !strings.Contains(got, want) {
-			t.Errorf("the warning must contain %q so it is actionable, got: %s", want, got)
-		}
-	}
-}
-
-// TestDetachingANonHolderDoesNotWarn is the counter-test. Detaching a host
-// that holds nothing removes only its own access, which OVER-fences -- the
-// safe direction -- and leaves the reservation protecting whoever remains.
-// Warning there would train an operator to ignore the warning that matters.
-func TestDetachingANonHolderDoesNotWarn(t *testing.T) {
-	c, v := stageHolder(t, "iqn.x:holder")
-	if got := c.fenceLossWarning(v.UUID, hOther); got != "" {
-		t.Errorf("detaching a non-holder is safe and must be silent, got: %s", got)
-	}
-}
-
-func TestNoReservationDoesNotWarn(t *testing.T) {
-	c, v := stageHolder(t, "")
-	if got := c.fenceLossWarning(v.UUID, hHolder); got != "" {
-		t.Errorf("no reservation means nothing to lose, got: %s", got)
-	}
-}
-
-// TestUnreadableReservationStateDoesNotFailTheUnmap: this is a report channel.
-// Failing an unmap because the kernel state could not be read would trade a
-// real operation for a diagnostic, and the operator may be detaching precisely
-// because something is already wrong.
-//
-// It must not be SILENT, though, which is what it used to be. Returning ""
-// gave an unreadable holder the same outcome as "no reservation is held", so
-// the operator was told nothing in the one moment they most needed to know
-// that fencing might be dropping. The unmap still proceeds; the difference is
-// that the uncertainty is now reported.
-func TestUnreadableReservationStateDoesNotFailTheUnmap(t *testing.T) {
-	c, v := stageHolder(t, "iqn.x:holder")
-	c.lio = lio.New(configfs.New(t.TempDir())) // empty tree: nothing to read
-	got := c.fenceLossWarning(v.UUID, hHolder)
-	if got == "" {
-		t.Fatal("an unreadable holder must say so, not be silent: silence is " +
-			"indistinguishable from 'no reservation is held'")
-	}
-	for _, want := range []string{"could NOT be determined", "verify fencing"} {
-		if !strings.Contains(got, want) {
-			t.Errorf("the warning must contain %q so it is actionable, got: %s", want, got)
-		}
-	}
-}
-
-// TestUnrecognisedHolderProseIsNotReadAsNoHolder is the regression test for
-// the fail-open three of four reviewers looked at and two identified.
-//
-// res_holder is human-formatted prose with no compatibility promise. parseHolder
-// used to return ("", "") for anything it did not recognise, and "" is an
-// ANSWER -- it means no reservation is held. So a kernel wording change would
-// have reported a protected device as unprotected, silently, in the one place
-// this project cannot afford it.
-func TestUnrecognisedHolderProseIsNotReadAsNoHolder(t *testing.T) {
-	c, v, root := stageHolderAt(t, "iqn.x:holder")
-
-	// A plausible future rendering that does not contain " Initiator: ".
-	name := backstoreName(v.UUID)
-	for _, b := range c.desiredLIO().Backstores {
-		if b.Name != name {
-			continue
-		}
-		p := filepath.Join(root, "core", fmt.Sprintf("fileio_%d", b.HBA), name, "pr", "res_holder")
-		if err := os.WriteFile(p, []byte("SPC-3 Reservation held by iqn.x:holder\n"), 0o644); err != nil {
-			t.Fatal(err)
-		}
-	}
-
-	got := c.fenceLossWarning(v.UUID, hHolder)
-	if got == "" {
-		t.Fatal("unrecognised res_holder prose was read as 'no reservation held' and " +
-			"produced no warning -- the fail-open direction")
-	}
-	if !strings.Contains(got, "could NOT be determined") {
-		t.Errorf("the warning must say the state is unknown, got: %s", got)
-	}
-}
-
-// stageResType writes pr/res_pr_type for the volume under test.
-func stageResType(t *testing.T, c *Coordinator, v Object, root, resType string) {
+// stagePRAttr writes an attribute under the volume's pr directory.
+func stagePRAttr(t *testing.T, c *Coordinator, v Object, root, attr, body string) {
 	t.Helper()
-	name := backstoreName(v.UUID)
-	for _, b := range c.desiredLIO().Backstores {
-		if b.Name != name {
-			continue
-		}
-		dir := filepath.Join(root, "core", fmt.Sprintf("fileio_%d", b.HBA), name, "pr")
-		if err := os.WriteFile(filepath.Join(dir, "res_pr_type"),
-			[]byte("SPC-3 Reservation Type: "+resType+"\n"), 0o644); err != nil {
-			t.Fatal(err)
-		}
-		return
+	bs := c.backstoreOf(v.UUID)
+	if bs == nil {
+		t.Fatal("the volume under test is not in the desired config; the fixture is wrong")
 	}
-	t.Fatal("the volume under test is not in the desired config; the fixture is wrong")
+	p := filepath.Join(root, "core", fmt.Sprintf("fileio_%d", bs.HBA), bs.Name, "pr", attr)
+	if err := os.WriteFile(p, []byte(body+"\n"), 0o644); err != nil {
+		t.Fatal(err)
+	}
 }
 
-// TestAllRegistrantsDoesNotWarn: for the ALL REGISTRANTS types, removing the
-// nominal holder enters __core_scsi3_complete_pro_release with unreg=1, which
-// TRANSFERS the reservation to the next registration rather than dropping it
-// (linux v6.6 drivers/target/target_core_pr.c:2463-2478). Nothing is lost, so
-// warning would be a false alarm -- and a warning that fires when nothing was
-// lost trains an operator to ignore the one that matters.
-func TestAllRegistrantsDoesNotWarn(t *testing.T) {
-	for _, rt := range []string{
-		"Write Exclusive Access, All Registrants",
-		"Exclusive Access, All Registrants",
+const noHolder = "No SPC-3 Reservation holder"
+
+func holderText(iqn string) string {
+	return "SPC-3 Reservation: iSCSI Initiator: " + iqn + ",i,0x00023d000004"
+}
+
+// atRisk is the risk of detaching the holder, which every case below starts
+// from.
+func atRisk(t *testing.T, c *Coordinator, v Object) *fenceRisk {
+	t.Helper()
+	r := c.fenceRiskOf(v.UUID, []string{"iqn.x:holder"}, "detaching")
+	if r == nil {
+		t.Fatal("detaching the holder can end the reservation")
+	}
+	return r
+}
+
+// The type cannot say what a detach did, only the holder read afterwards can.
+// An All Registrants reservation passes to another registration if there is
+// one, and is released with the last (linux v6.6
+// drivers/target/target_core_pr.c:2463-2478).
+func TestFenceOutcomeIsWhatTheKernelShowsAfterwards(t *testing.T) {
+	const (
+		regOnly = "Write Exclusive Access, Registrants Only"
+		allReg  = "Write Exclusive Access, All Registrants"
+	)
+	for name, tc := range map[string]struct {
+		resType, after string
+		released       bool
+		want           string // "" means no warning
+	}{
+		"released":            {regOnly, noHolder, true, "re-attaching does not restore"},
+		"last all-registrant": {allReg, noHolder, true, "RELEASED"},
+		"transferred":         {allReg, holderText("iqn.x:other"), false, ""},
+		"replaced":            {regOnly, holderText("iqn.x:other"), false, "iqn.x:other holds one now"},
+		"not reached yet":     {regOnly, holderText("iqn.x:holder"), false, "still shows iqn.x:holder"},
+		"unreadable after":    {regOnly, "SPC-3 Reservation held by iqn.x:holder", false, "could NOT be determined"},
 	} {
-		c, v, root := stageHolderAt(t, "iqn.x:holder")
-		stageResType(t, c, v, root, rt)
-		if got := c.fenceLossWarning(v.UUID, hHolder); got != "" {
-			t.Errorf("%s: the reservation transfers rather than releasing, so there is "+
-				"nothing to warn about, got %q", rt, got)
-		}
-	}
+		t.Run(name, func(t *testing.T) {
+			c, v, root := stageHolderAt(t, "iqn.x:holder")
+			stagePRAttr(t, c, v, root, "res_pr_type", "SPC-3 Reservation Type: "+tc.resType)
+			r := atRisk(t, c, v)
+			stagePRAttr(t, c, v, root, "res_holder", tc.after)
 
-	// Control: the identical fixture with a type that DOES release must warn,
-	// or the assertions above would pass for any reason at all.
-	c, v, root := stageHolderAt(t, "iqn.x:holder")
-	stageResType(t, c, v, root, "Write Exclusive Access, Registrants Only")
-	if got := c.fenceLossWarning(v.UUID, hHolder); got == "" {
-		t.Error("control: a registrants-only reservation IS released and must warn")
+			released, got := c.fenceOutcome(r)
+			if released != tc.released {
+				t.Errorf("released = %v, want %v: %s", released, tc.released, got)
+			}
+			if (got == "") != (tc.want == "") || !strings.Contains(got, tc.want) {
+				t.Errorf("warning = %q, want it to contain %q", got, tc.want)
+			}
+			if !released && strings.Contains(got, "RELEASED") {
+				t.Errorf("claims a release nobody observed: %s", got)
+			}
+		})
 	}
 }
 
-// TestSPC2ReservationDoesNotWarn: res_holder renders a legacy SPC-2
-// reservation through the same " Initiator: " shape
-// (linux v6.6 drivers/target/target_core_configfs.c:1804), but
-// core_scsi3_free_pr_reg_from_nacl never touches dev->reservation_holder where
-// one lives. So an unmap does not release it, and naming it a SCSI-3
-// reservation would be wrong twice over.
-func TestSPC2ReservationDoesNotWarn(t *testing.T) {
+// Only a detach that loses the holder its access can cost the volume its
+// reservation. Taking it from anyone else over-fences. An SPC-2 reservation is
+// rendered in the same shape (linux v6.6
+// drivers/target/target_core_configfs.c:1804), but a detach leaves it alone.
+func TestWhatPutsNoReservationAtRisk(t *testing.T) {
+	for name, tc := range map[string]struct{ holder, losing string }{
+		"not the holder": {holderText("iqn.x:holder"), "iqn.x:other"},
+		"no reservation": {noHolder, "iqn.x:holder"},
+		"spc-2":          {"SPC-2 Reservation: iSCSI Initiator: iqn.x:holder", "iqn.x:holder"},
+	} {
+		t.Run(name, func(t *testing.T) {
+			c, v, root := stageHolderAt(t, "")
+			stagePRAttr(t, c, v, root, "res_holder", tc.holder)
+			if r := c.fenceRiskOf(v.UUID, []string{tc.losing}, "detaching"); r != nil {
+				t.Errorf("reported a risk where there is none: %+v", r)
+			}
+		})
+	}
+}
+
+// Prose the parser does not know is not "no reservation held", before the
+// change as much as after it.
+func TestAnUnreadableHolderIsReportedNotIgnored(t *testing.T) {
+	c, v, root := stageHolderAt(t, "")
+	stagePRAttr(t, c, v, root, "res_holder", "SPC-3 Reservation held by iqn.x:holder")
+	r := atRisk(t, c, v)
+	stagePRAttr(t, c, v, root, "res_holder", noHolder)
+
+	released, got := c.fenceOutcome(r)
+	if released || !strings.Contains(got, "could NOT be determined") {
+		t.Errorf("released = %v, warning = %q; want it reported as unknown", released, got)
+	}
+}
+
+// The last detach removes the backstore. Nobody is left who could write, and a
+// later attach finds the reservation over.
+func TestLastAttachmentSaysNothingCanWrite(t *testing.T) {
 	c, v, root := stageHolderAt(t, "iqn.x:holder")
-	name := backstoreName(v.UUID)
-	for _, b := range c.desiredLIO().Backstores {
-		if b.Name != name {
-			continue
+	r := atRisk(t, c, v)
+	c.st.Connections = slices.DeleteFunc(c.st.Connections, func(cn *Connection) bool {
+		return cn.ObjectUUID == v.UUID
+	})
+	c.pruneExports()
+	if err := os.RemoveAll(filepath.Join(root, "core", fmt.Sprintf("fileio_%d", r.bs.HBA), r.bs.Name)); err != nil {
+		t.Fatal(err)
+	}
+
+	released, got := c.fenceOutcome(r)
+	if !released || !strings.Contains(got, "nothing can write") || !strings.Contains(got, "re-attaching does not restore") {
+		t.Errorf("released = %v, warning = %q; want a release that a later attach does not undo",
+			released, got)
+	}
+	if strings.Contains(got, "NOW") {
+		t.Errorf("claims what does not hold once nothing is attached: %q", got)
+	}
+
+	r.readErr = errors.New("injected")
+	released, got = c.fenceOutcome(r)
+	if released || !strings.Contains(got, "nothing can write") || strings.Contains(got, "could NOT be determined") {
+		t.Errorf("released = %v, warning = %q; want no release claimed, and nothing able to write", released, got)
+	}
+}
+
+// The record says nothing is attached before the kernel does. Until the
+// backstore has gone, whoever is still mapped can write.
+func TestADetachedVolumeStillInTheKernelCanBeWritten(t *testing.T) {
+	c, v, root := stageHolderAt(t, "iqn.x:holder")
+	r := atRisk(t, c, v)
+	stagePRAttr(t, c, v, root, "res_holder", noHolder)
+	c.st.Connections = nil
+	c.pruneExports()
+
+	if released, got := c.fenceOutcome(r); !released || !strings.Contains(got, "can write to the volume NOW") {
+		t.Errorf("released = %v, warning = %q; want it to say the volume can be written", released, got)
+	}
+}
+
+// A detach whose reconcile fails has released nothing yet. The reconcile that
+// finishes it is what does, and nobody is waiting on that one for an answer.
+func TestAReleaseFinishedLaterIsReported(t *testing.T) {
+	ctx := context.Background()
+	c, v, root := stageHolderAt(t, "iqn.x:holder")
+	e := newEvents(t)
+	c.log = e.log
+	if _, err := c.Disconnect(ctx, KindVolume, v.UUID, hHolder); err == nil {
+		t.Fatal("setup: the reconcile must fail")
+	}
+	e.none(t, eventPRReleased)
+
+	stagePRAttr(t, c, v, root, "res_holder", noHolder)
+	good := p("10.0.0.1", 3260)
+	c.lio = portalTree(t, good).lio
+	c.st.Portals, c.st.Connections = []lio.Portal{good}, nil
+	for range 2 {
+		c.applied = nil
+		if _, err := c.reconcile(ctx, nil); err != nil {
+			t.Fatalf("setup: the reconcile must succeed: %v", err)
 		}
-		dir := filepath.Join(root, "core", fmt.Sprintf("fileio_%d", b.HBA), name, "pr")
-		if err := os.WriteFile(filepath.Join(dir, "res_holder"),
-			[]byte("SPC-2 Reservation: iSCSI Initiator: iqn.x:holder\n"), 0o644); err != nil {
+	}
+	m := e.one(t, eventPRReleased)
+	want(t, m, "resource_id", v.UUID)
+}
+
+// A failed reconcile can leave the kernel owing a change that moves the
+// reservation onto the initiator about to lose its access.
+func TestABindingIsJudgedOnceTheKernelHasCaughtUp(t *testing.T) {
+	c, v, root := stageHolderAt(t, "iqn.x:other")
+	c.st.Connections = c.st.Connections[1:]
+	c.pruneExports()
+	stageLive(t, c, root)
+	// A child that nothing here removes stops the ACL's removal.
+	if err := os.Mkdir(filepath.Join(root, "iscsi", c.cfg.TargetIQN, "tpgt_1/acls/iqn.x:holder/child"), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	c.lastReconcileErr = errors.New("an earlier reconcile failed")
+	c.lio.SetSavedReservations(func(lio.Backstore) (lio.SavedReservations, error) {
+		stagePRAttr(t, c, v, root, "res_holder", holderText("iqn.x:holder"))
+		return lio.SavedReservations{}, nil
+	})
+
+	_, warning, err := c.SetBindings(context.Background(), hHolder, nil, nil, []string{"iqn.x:holder"})
+	if c.lastReconcileErr == nil || err == nil {
+		t.Fatal("setup: the change must fail to reach the kernel")
+	}
+	if !strings.Contains(warning, "still shows iqn.x:holder") {
+		t.Errorf("warning = %q, want the reservation reported (%v)", warning, err)
+	}
+}
+
+// stageLive writes the attributes a reconcile of c's records reads back, so
+// that one which changes nothing succeeds.
+func stageLive(t *testing.T, c *Coordinator, root string) {
+	t.Helper()
+	files := map[string]string{}
+	c.st.Portals = []lio.Portal{p("10.0.0.1", 3260)}
+	cfg := c.desiredLIO()
+	for _, b := range cfg.Backstores {
+		d := fmt.Sprintf("core/fileio_%d/%s/", b.HBA, b.Name)
+		files[d+"enable"] = "1"
+		files[d+"udev_path"] = b.Dev
+		files[d+"info"] = fmt.Sprintf("TCM FILEIO ID: 0  File: %s  Size: %d  Mode: O_DSYNC", b.Dev, b.Size)
+		files[d+"wwn/vpd_unit_serial"] = "T10 VPD Unit Serial Number: " + b.WWN
+		for k, v := range b.Attributes {
+			files[d+"attrib/"+k] = v
+		}
+	}
+	tpg := "iscsi/" + c.cfg.TargetIQN + "/tpgt_1/"
+	files[tpg+"enable"] = "1"
+	files[tpg+"np/"+c.st.Portals[0].String()+"/iser"] = "0"
+	for _, h := range c.st.Hosts {
+		for _, cn := range c.connectionsOf(h.UUID) {
+			for _, iqn := range h.Bindings.IQNs {
+				files[fmt.Sprintf("%sacls/%s/lun_%d/write_protect", tpg, iqn, cn.LUN)] = "0"
+			}
+		}
+	}
+	for _, d := range []string{"lun", "attrib", "param"} {
+		if err := os.MkdirAll(filepath.Join(root, tpg, d), 0o755); err != nil {
 			t.Fatal(err)
 		}
 	}
-	if got := c.fenceLossWarning(v.UUID, hHolder); got != "" {
-		t.Errorf("an unmap does not release an SPC-2 reservation, got %q", got)
-	}
-}
-
-// TestLastAttachmentSaysTheReservationMayReturn: whether the release is
-// PERMANENT depends on whether the backstore survives. It survives only while
-// some other host is attached; if this is the last attachment, reconcile
-// removes it and a later attach recreates it and replays the saved APTPL
-// records. Both are fence loss now, but "re-attaching does not restore it" is
-// false in the second case, and the original text said it unconditionally.
-func TestLastAttachmentSaysTheReservationMayReturn(t *testing.T) {
-	c, v, _ := stageHolderAt(t, "iqn.x:holder")
-
-	withOther := c.fenceLossWarning(v.UUID, hHolder)
-	if !strings.Contains(withOther, "does not restore it") {
-		t.Errorf("with another host attached the backstore survives, so the release "+
-			"is permanent: %q", withOther)
-	}
-
-	// Drop the other attachment: this detach now removes the last one.
-	kept := c.st.Connections[:0]
-	for _, a := range c.st.Connections {
-		if a.ObjectUUID == v.UUID && a.HostUUID == hOther {
-			continue
+	for name, body := range files {
+		name = filepath.Join(root, name)
+		if err := os.MkdirAll(filepath.Dir(name), 0o755); err != nil {
+			t.Fatal(err)
 		}
-		kept = append(kept, a)
+		if err := os.WriteFile(name, []byte(body+"\n"), 0o644); err != nil {
+			t.Fatal(err)
+		}
 	}
-	c.st.Connections = kept
-
-	last := c.fenceLossWarning(v.UUID, hHolder)
-	if !strings.Contains(last, "may return") {
-		t.Errorf("as the last attachment the backstore is removed and recreated, so "+
-			"the saved records can replay: %q", last)
+	if _, err := c.reconcile(context.Background(), nil); err != nil {
+		t.Fatalf("the staged tree does not match the records: %v", err)
 	}
-	if strings.Contains(last, "does not restore it") {
-		t.Errorf("this claims permanence the code did not establish: %q", last)
-	}
+	c.applied = nil
 }
 
-// TestUnmapWarningSurvivesACommitFailure is the regression test for the one
-// finding a merge review rated HIGH.
-//
-// commit PERSISTS before it reconciles, and its own contract is that "a
-// reconcile failure AFTER a valid, durable commit is reported but not rolled
-// back (the db is the source of truth; startup replay re-reconciles)". So on
-// that path the detach still happens and the reservation is still released --
-// yet the code returned ("", err), dropping the warning entirely, on the one
-// path where an operator is least likely to go looking because the response
-// already reports a failure. It was not logged either: the log line sat after
-// commit.
-//
-// The fixture stages res_holder but not the target tree, so the reconcile
-// inside commit fails after the db write succeeds.
+// commit records the change before it reconciles, so the detach stands even
+// when the reconcile fails. The fixture stages a holder but no target tree, so
+// that is what happens here.
 func TestUnmapWarningSurvivesACommitFailure(t *testing.T) {
 	c, v := stageHolder(t, "iqn.x:holder")
 
@@ -321,12 +357,40 @@ func TestUnmapWarningSurvivesACommitFailure(t *testing.T) {
 	if err == nil {
 		t.Fatal("this fixture must fail in reconcile, or it is not testing the path")
 	}
-	if warning == "" {
-		t.Fatal("the detach is durable and the reservation is released, so the " +
-			"warning must be returned WITH the error, not discarded")
+	if !strings.Contains(warning, "still shows iqn.x:holder") {
+		t.Errorf("the warning must come back with the error, got %q", warning)
 	}
-	if !strings.Contains(warning, "RELEASED") {
-		t.Errorf("the warning must name the loss, got %q", warning)
+}
+
+// A change that never reached the disk is undone, and nothing touched the
+// kernel, so there is no release to report.
+func TestARolledBackChangeReportsNoRelease(t *testing.T) {
+	ctx := context.Background()
+	for name, change := range map[string]func(*Coordinator, Object) (string, error){
+		"disconnect": func(c *Coordinator, v Object) (string, error) {
+			return c.Disconnect(ctx, KindVolume, v.UUID, hHolder)
+		},
+		"bindings": func(c *Coordinator, _ Object) (string, error) {
+			_, w, err := c.SetBindings(ctx, hHolder, nil, nil, []string{"iqn.x:holder"})
+			return w, err
+		},
+	} {
+		t.Run(name, func(t *testing.T) {
+			c, v := stageHolder(t, "iqn.x:holder")
+			e := newEvents(t)
+			c.log = e.log
+			blockPersist(t, c)
+
+			warning, err := change(c, v)
+			if err == nil {
+				t.Fatal("setup: the write must fail")
+			}
+			if warning != "" {
+				t.Errorf("warned about a change that did not happen: %q", warning)
+			}
+			e.none(t, eventPRReleased)
+			e.none(t, eventPRReleaseUnproven)
+		})
 	}
 }
 
