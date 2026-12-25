@@ -3,7 +3,9 @@ package appliance
 import (
 	"context"
 	"errors"
+	"fmt"
 	"net/http"
+	"os"
 	"path/filepath"
 	"strings"
 	"testing"
@@ -65,12 +67,12 @@ func TestVolumesAndSnapshotsHaveSeparateNamespaces(t *testing.T) {
 		t.Fatal("the snapshot reused the volume's identity")
 	}
 
-	gotVol, ok := c.Get(KindVolume, "db-1")
-	if !ok || gotVol.UUID != vol.UUID {
+	gotVol, err := c.Get(KindVolume, "db-1")
+	if err != nil || gotVol.UUID != vol.UUID {
 		t.Errorf("looking up the volume returned %+v", gotVol)
 	}
-	gotSnap, ok := c.Get(KindSnapshot, "db-1")
-	if !ok || gotSnap.UUID != snap.UUID {
+	gotSnap, err := c.Get(KindSnapshot, "db-1")
+	if err != nil || gotSnap.UUID != snap.UUID {
 		t.Errorf("looking up the snapshot returned %+v", gotSnap)
 	}
 	if gotSnap.Source != vol.UUID {
@@ -143,15 +145,15 @@ func TestRenameKeepsIdentity(t *testing.T) {
 	if renamed.UUID != o.UUID || renamed.WWN != o.WWN {
 		t.Errorf("rename changed identity: %+v vs %+v", renamed, o)
 	}
-	if _, ok := c.Get(KindVolume, "before"); ok {
+	if _, err := c.Get(KindVolume, "before"); err == nil {
 		t.Error("the old name still resolves")
 	}
-	if got, ok := c.Get(KindVolume, "after"); !ok || got.UUID != o.UUID {
+	if got, err := c.Get(KindVolume, "after"); err != nil || got.UUID != o.UUID {
 		t.Error("the new name does not resolve")
 	}
 	// The uuid keeps working, because a caller that stored one must not be
 	// broken by the API becoming name-first.
-	if got, ok := c.Get(KindVolume, o.UUID); !ok || got.Name != "after" {
+	if got, err := c.Get(KindVolume, o.UUID); err != nil || got.Name != "after" {
 		t.Error("the uuid stopped resolving after a rename")
 	}
 	// Renaming onto a name that is taken is refused rather than silently
@@ -176,7 +178,7 @@ func TestDeleteFreesTheName(t *testing.T) {
 	if err := c.Delete(context.Background(), KindVolume, "recycled"); err != nil {
 		t.Fatal(err)
 	}
-	if _, ok := c.Get(KindVolume, "recycled"); ok {
+	if _, err := c.Get(KindVolume, "recycled"); err == nil {
 		t.Error("the name still resolves after delete")
 	}
 	// Reusable, which is the point: a caller that deletes and recreates under
@@ -249,6 +251,14 @@ func TestBindingsAddAndRemove(t *testing.T) {
 		_, _, _ = c.SetBindings(context.Background(), "node-7", nil, []string{"iqn.x:two"}, nil)
 		if got := bindings(c); len(got) != 2 {
 			t.Errorf("bindings = %v, want the set unchanged", got)
+		}
+	})
+
+	t.Run("adding one twice adds it once", func(t *testing.T) {
+		c := seed(t, "iqn.x:one")
+		_, _, _ = c.SetBindings(context.Background(), "node-7", nil, []string{"iqn.x:two", "iqn.x:two"}, nil)
+		if got := bindings(c); len(got) != 2 {
+			t.Errorf("bindings = %v, want iqn.x:two added once", got)
 		}
 	})
 
@@ -328,6 +338,26 @@ func TestConnectIsIdempotentAndNamesTheConflict(t *testing.T) {
 	}
 }
 
+// The next start refuses an index past the limit.
+func TestConnectRefusesWhenEveryIndexIsTaken(t *testing.T) {
+	c, v := stageHolder(t, "")
+	c.st.Connections, c.st.Exports = nil, map[string]int{}
+	for i := range maxLUN {
+		c.st.Exports[fmt.Sprintf("%08x-0000-4000-8000-000000000000", i)] = i
+	}
+	if err := c.exportIndex(v.UUID); err != nil || c.st.Exports[v.UUID] != maxLUN {
+		t.Fatalf("the last index is usable: %d, %v", c.st.Exports[v.UUID], err)
+	}
+	_, _, err := c.Connect(context.Background(), KindVolume, "other", hHolder, 0, true)
+	assertCode(t, err, http.StatusConflict, CodeUnsupportedState)
+	if err != nil && !strings.Contains(err.Error(), "as many as") {
+		t.Errorf("refused for another reason: %v", err)
+	}
+	if len(c.st.Connections) != 0 {
+		t.Error("a refused connection was recorded")
+	}
+}
+
 func TestConnectionsAreListedByName(t *testing.T) {
 	c, v := stageHolder(t, "")
 
@@ -375,11 +405,12 @@ func bareCoordinator(t *testing.T) *Coordinator {
 		t.Fatal(err)
 	}
 	return &Coordinator{
-		store:  store,
-		lio:    lio.New(configfs.New(t.TempDir())),
-		cfg:    Config{TargetIQN: "iqn.2026-01.dev.glitr:app"},
-		st:     db{Version: dbVersion, Exports: map[string]int{}},
-		dbPath: filepath.Join(t.TempDir(), "appliance.json"),
+		store:   store,
+		lio:     lio.New(configfs.New(t.TempDir())),
+		cfg:     Config{TargetIQN: "iqn.2026-01.dev.glitr:app"},
+		st:      db{Version: dbVersion, Exports: map[string]int{}},
+		started: true,
+		dbPath:  filepath.Join(t.TempDir(), "appliance.json"),
 	}
 }
 
@@ -421,6 +452,92 @@ func TestRepeatConnectDoesNotReportCreated(t *testing.T) {
 	}
 }
 
+// repeats are requests for what stageHolder's records already say.
+func repeats(ctx context.Context) map[string]func(*Coordinator, Object) error {
+	return map[string]func(*Coordinator, Object) error{
+		"create-host": func(c *Coordinator, _ Object) error {
+			_, _, err := c.CreateHost(ctx, "holder", []string{"iqn.x:holder"})
+			return err
+		},
+		"connect": func(c *Coordinator, v Object) error {
+			_, _, err := c.Connect(ctx, KindVolume, v.Name, "holder", 1, true)
+			return err
+		},
+		"disconnect": func(c *Coordinator, _ Object) error {
+			_, err := c.Disconnect(ctx, KindVolume, "other", "other")
+			return err
+		},
+		"resize": func(c *Coordinator, v Object) error {
+			_, err := c.Resize(ctx, KindVolume, v.Name, v.Capacity)
+			return err
+		},
+		"portals": func(c *Coordinator, _ Object) error {
+			_, err := c.SetPortals(ctx, c.st.Portals)
+			return err
+		},
+	}
+}
+
+// A repeat finds the record already as asked, but the first attempt may have
+// got no further than that. The fixture's tree cannot be reconciled, so it has
+// to say so.
+func TestARepeatDoesNotHideAFailedReconcile(t *testing.T) {
+	for name, repeat := range repeats(context.Background()) {
+		t.Run(name, func(t *testing.T) {
+			c, v := stageHolder(t, "")
+			c.st.Portals = []lio.Portal{p("10.0.0.1", 3260)}
+			if err := repeat(c, v); err != nil {
+				t.Fatalf("a healthy repeat must not touch the kernel: %v", err)
+			}
+			c.lastReconcileErr = errors.New("the first attempt failed")
+			e := newEvents(t)
+			c.log = e.log
+			assertCode(t, repeat(c, v), http.StatusServiceUnavailable, CodeReconcileFailed)
+			if !strings.Contains(e.buf.String(), `"reconcile_outcome":"failed"`) {
+				t.Errorf("the operation event does not report the reconcile:\n%s", e.buf.String())
+			}
+		})
+	}
+}
+
+// Nor may it hide that the first attempt's record could be lost to a power
+// failure.
+func TestARepeatDoesNotHideARecordThatMayNotSurvive(t *testing.T) {
+	ctx := context.Background()
+	all := repeats(ctx)
+	all["create"] = func(c *Coordinator, v Object) error {
+		_, _, err := c.Create(ctx, KindVolume, CreateRequest{Name: v.Name, Size: v.Capacity})
+		return err
+	}
+	all["rename"] = func(c *Coordinator, v Object) error {
+		_, err := c.Rename(ctx, KindVolume, v.UUID, v.Name)
+		return err
+	}
+	all["rename-host"] = func(c *Coordinator, _ Object) error {
+		_, err := c.RenameHost(ctx, "holder", "holder")
+		return err
+	}
+	for name, repeat := range all {
+		t.Run(name, func(t *testing.T) {
+			c, v := stageHolder(t, "")
+			c.st.Portals = []lio.Portal{p("10.0.0.1", 3260)}
+			failDirSync(t, filepath.Dir(c.dbPath))
+			if err := c.persist(ctx, nil); !errors.Is(err, errPersistedNotDurable) {
+				t.Fatalf("setup: want a directory sync failure, got %v", err)
+			}
+			if err := repeat(c, v); !errors.Is(err, errPersistedNotDurable) {
+				t.Errorf("err = %v, want the record reported as not durable", err)
+			}
+			if err := os.Chmod(filepath.Dir(c.dbPath), 0o700); err != nil {
+				t.Fatal(err)
+			}
+			if err := repeat(c, v); err != nil {
+				t.Errorf("the repeat did not make the record durable: %v", err)
+			}
+		})
+	}
+}
+
 // TestConnectionFilterRefusesAnAmbiguousName: volumes and snapshots are
 // separate namespaces, so one name can identify two objects. Filtering used to
 // try volumes first and answer with that object's connections, reporting the
@@ -449,14 +566,14 @@ func TestConnectionFilterRefusesAnAmbiguousName(t *testing.T) {
 	}
 	assertCode(t, err, http.StatusBadRequest, CodeInvalidInput)
 
-	// Saying which resolves it, and so does a uuid: it cannot be ambiguous.
+	// Saying which resolves it, and so does a uuid that is nothing's name.
 	if got, err := c.ListConnections(v.Name, KindVolume, ""); err != nil {
 		t.Errorf("naming the kind must resolve the ambiguity: %v", err)
 	} else if len(got) == 0 {
 		t.Error("the volume's connections must still be listed")
 	}
 	if got, err := c.ListConnections(v.UUID, "", ""); err != nil {
-		t.Errorf("a uuid is never ambiguous: %v", err)
+		t.Errorf("the uuid must resolve: %v", err)
 	} else if len(got) == 0 {
 		t.Error("the volume's connections must be listed by uuid")
 	}
@@ -466,6 +583,35 @@ func TestConnectionFilterRefusesAnAmbiguousName(t *testing.T) {
 		t.Errorf("the snapshot must be addressable: %v", err)
 	} else if len(got) != 0 {
 		t.Errorf("the snapshot has no connections, got %d", len(got))
+	}
+}
+
+func TestCreateRefusesAnUnknownKind(t *testing.T) {
+	c := bareCoordinator(t)
+	_, _, err := c.Create(context.Background(), "disk", CreateRequest{Name: "v", Size: MinVolumeSize})
+	assertCode(t, err, http.StatusBadRequest, CodeInvalidInput)
+}
+
+// A copy takes its source's block size, so repeating the create must not
+// compare the one requested.
+func TestRepeatCopyIgnoresTheRequestedBlockSize(t *testing.T) {
+	c := bareCoordinator(t)
+	vol, _, err := c.Create(context.Background(), KindVolume, CreateRequest{
+		Name: "src", Size: MinVolumeSize, BlockSize: MaxBlockSize})
+	if err != nil {
+		t.Fatal(err)
+	}
+	// Seeded, because a real copy needs a reflink filesystem.
+	c.st.Objects = append(c.st.Objects, &Object{
+		UUID: "5f3a91c4-0000-4000-8000-0000000000aa", Name: "copy", Kind: KindVolume,
+		WWN: "aaaabbbbccccddee", Source: vol.UUID, Capacity: vol.Capacity,
+		BlockSize: vol.BlockSize, State: stateReady,
+	})
+	for _, bs := range []int{0, DefaultBlockSize} {
+		if _, created, err := c.Create(context.Background(), KindVolume, CreateRequest{
+			Name: "copy", BlockSize: bs, Source: "src", SourceKind: KindVolume}); err != nil || created {
+			t.Errorf("block_size %d: created = %v, err = %v, want the existing copy", bs, created, err)
+		}
 	}
 }
 
@@ -542,5 +688,108 @@ func TestRepeatCreateSurvivesADeletedSource(t *testing.T) {
 		Name: "snap-1", Source: "src", SourceKind: KindVolume})
 	if err == nil {
 		t.Error("a name that now resolves to a DIFFERENT object must be refused")
+	}
+}
+
+// A caller that stored a uuid must never reach whatever was later given that
+// uuid as its name, even once the thing it identified is gone.
+func TestANameCannotBeAnotherThingsUUID(t *testing.T) {
+	ctx := context.Background()
+	const retired = "5f3a91c4-0000-4000-8000-0000000000aa"
+	c, v := stageHolder(t, "")
+
+	for _, id := range []string{v.UUID, hHolder, retired} {
+		_, _, err := c.Create(ctx, KindSnapshot, CreateRequest{Name: id, Size: MinVolumeSize})
+		assertCode(t, err, http.StatusBadRequest, CodeInvalidInput)
+		_, err = c.Rename(ctx, KindVolume, "other", id)
+		assertCode(t, err, http.StatusBadRequest, CodeInvalidInput)
+		_, _, err = c.CreateHost(ctx, id, nil)
+		assertCode(t, err, http.StatusBadRequest, CodeInvalidInput)
+		_, err = c.RenameHost(ctx, "other", id)
+		assertCode(t, err, http.StatusBadRequest, CodeInvalidInput)
+	}
+
+	// An older build accepted them, so repeating those requests still works.
+	c.objectByName(KindVolume, "other").Name = retired
+	c.hostByName("other").Name = retired
+	if err := c.validateLoaded(); err != nil {
+		t.Fatalf("an existing database must still load: %v", err)
+	}
+	if _, created, err := c.Create(ctx, KindVolume,
+		CreateRequest{Name: retired, Size: MinVolumeSize}); err != nil || created {
+		t.Errorf("repeated create: created %v, %v", created, err)
+	}
+	if _, err := c.Rename(ctx, KindVolume, retired, retired); err != nil {
+		t.Errorf("repeated rename: %v", err)
+	}
+	if _, created, err := c.CreateHost(ctx, retired, c.hostByName(retired).Bindings.IQNs); err != nil || created {
+		t.Errorf("repeated host create: created %v, %v", created, err)
+	}
+	if _, err := c.RenameHost(ctx, retired, retired); err != nil {
+		t.Errorf("repeated host rename: %v", err)
+	}
+}
+
+// Neither request describes the copy that is there.
+func TestARepeatedCreateMatchesTheSourceItNamed(t *testing.T) {
+	c := bareCoordinator(t)
+	src := mustObject(t, c, "src", MinVolumeSize)
+	mustObject(t, c, "copy", MinVolumeSize)
+	c.objectByName(KindVolume, "copy").Source = src.UUID
+
+	for name, req := range map[string]CreateRequest{
+		"no source":    {Name: "copy", Size: MinVolumeSize},
+		"another kind": {Name: "copy", Source: src.UUID, SourceKind: KindSnapshot},
+	} {
+		t.Run(name, func(t *testing.T) {
+			_, _, err := c.Create(context.Background(), KindVolume, req)
+			assertCode(t, err, http.StatusConflict, CodeConfigurationMismatch)
+		})
+	}
+	if _, created, err := c.Create(context.Background(), KindVolume,
+		CreateRequest{Name: "copy", Source: src.UUID, SourceKind: KindVolume}); err != nil || created {
+		t.Errorf("the request that made it: created %v, %v", created, err)
+	}
+}
+
+// A copy's source can be gone and its uuid now be another volume's name.
+func TestARepeatedCopyPrefersALiveName(t *testing.T) {
+	c, gone := bareCoordinator(t), "5f3a91c4-0000-4000-8000-0000000000aa"
+	mustObject(t, c, "copy", MinVolumeSize)
+	mustObject(t, c, "named", MinVolumeSize)
+	c.objectByName(KindVolume, "copy").Source = gone
+	c.objectByName(KindVolume, "named").Name = gone
+
+	_, _, err := c.Create(context.Background(), KindVolume,
+		CreateRequest{Name: "copy", Source: gone, SourceKind: KindVolume})
+	assertCode(t, err, http.StatusConflict, CodeConfigurationMismatch)
+}
+
+// An older build accepted these names, so such a database must still load, but
+// the reference must reach neither candidate.
+func TestAnAmbiguousReferenceIsRefused(t *testing.T) {
+	ctx := context.Background()
+	c, v := stageHolder(t, "")
+	other := c.objectByName(KindVolume, "other")
+	other.Name = v.UUID
+	c.hostByName("other").Name = hHolder
+	if err := c.validateLoaded(); err != nil {
+		t.Fatalf("an existing database must still load: %v", err)
+	}
+
+	_, err := c.Get(KindVolume, v.UUID)
+	assertCode(t, err, http.StatusBadRequest, CodeInvalidInput)
+	assertCode(t, c.Delete(ctx, KindVolume, v.UUID), http.StatusBadRequest, CodeInvalidInput)
+	_, err = c.GetHost(hHolder)
+	assertCode(t, err, http.StatusBadRequest, CodeInvalidInput)
+	_, err = c.ListConnections(v.UUID, "", "")
+	assertCode(t, err, http.StatusBadRequest, CodeInvalidInput)
+
+	// The way out: the badly named one still answers to its own uuid.
+	if _, err := c.Rename(ctx, KindVolume, other.UUID, "fixed"); err != nil {
+		t.Fatal(err)
+	}
+	if o, err := c.Get(KindVolume, v.UUID); err != nil || o.Name != v.Name {
+		t.Errorf("after the rename the uuid resolves to %+v, %v", o, err)
 	}
 }

@@ -6,22 +6,34 @@ import (
 	"net/http"
 	"slices"
 	"strings"
+
+	"github.com/cwedgwood/glitr/lio"
 )
 
-// Host and connection operations.
-//
-// A host is an initiator as the appliance models it: a UUID for identity, a
-// name for callers, and a set of fabric bindings that let a particular
-// initiator prove it is this host. LIO has no such object -- it has ACLs keyed
-// by initiator IQN -- so every host here becomes one ACL per binding, and a
-// host with no bindings becomes nothing at all.
+// maxLUN is the highest LUN a caller may ask for, so that one the kernel would
+// refuse is never recorded.
+const maxLUN = 16383
 
-// CreateHost registers a host, or returns the existing one when the name is
-// taken by a host with the same bindings.
-//
-// created reports whether this call is what registered it; false means the
-// name was already taken by a matching host. See [Coordinator.Create] for why
-// the distinction is reported rather than hidden.
+// ConnInfo is what a client needs to connect to a mapped volume.
+type ConnInfo struct {
+	TargetIQN string       `json:"target_iqn"`
+	Portals   []lio.Portal `json:"portals"`
+	LUN       int          `json:"lun"`
+	Wwid      string       `json:"wwid"`
+}
+
+// connInfo is what an initiator needs to reach a mapped volume. Caller must
+// hold c.mu.
+func (c *Coordinator) connInfo(o *Object, lun int) ConnInfo {
+	return ConnInfo{
+		TargetIQN: c.cfg.TargetIQN,
+		Portals:   c.portals(),
+		LUN:       lun, Wwid: Wwid(o.WWN),
+	}
+}
+
+// CreateHost registers a host, or returns the existing one, with created false,
+// when the name is taken by a host with the same bindings in any order.
 func (c *Coordinator) CreateHost(ctx context.Context, name string, iqns []string) (h Host, created bool, err error) {
 	ev := c.beginOp(ctx, eventHostCreate, "resource_name", name, "iqn_count", len(iqns))
 	defer func() { ev.set("created", created).finish(err) }()
@@ -33,8 +45,6 @@ func (c *Coordinator) CreateHost(ctx context.Context, name string, iqns []string
 	defer c.mu.Unlock()
 
 	if existing := c.hostByName(name); existing != nil {
-		// Compared as a SET: a caller replaying a create must not be punished
-		// for a different ordering.
 		want := append([]string(nil), iqns...)
 		got := append([]string(nil), existing.Bindings.IQNs...)
 		slices.Sort(want)
@@ -44,15 +54,18 @@ func (c *Coordinator) CreateHost(ctx context.Context, name string, iqns []string
 				"host %q already exists with bindings %v, not %v", name, existing.Bindings.IQNs, iqns)
 		}
 		ev.set("resource_id", existing.UUID)
+		if err := c.settle(ctx, ev); err != nil {
+			return Host{}, false, err
+		}
 		return copyHost(*existing), false, nil
+	}
+	if err := checkNewName(name); err != nil {
+		return Host{}, false, err
 	}
 	if err := c.checkIQNs(iqns, ""); err != nil {
 		return Host{}, false, err
 	}
-	uuid, err := newHostUUID()
-	if err != nil {
-		return Host{}, false, err
-	}
+	uuid := newUUID()
 	ev.set("resource_id", uuid)
 	var newHost Host
 	if err := c.commit(ctx, ev, func() error {
@@ -73,7 +86,7 @@ func (c *Coordinator) CreateHost(ctx context.Context, name string, iqns []string
 func (c *Coordinator) checkIQNs(iqns []string, exceptHost string) error {
 	seen := map[string]bool{}
 	for _, q := range iqns {
-		if !validIQN(q) {
+		if !lio.ValidInitiatorIQN(q) {
 			return statusErrCode(http.StatusBadRequest, CodeInvalidInput,
 				"invalid initiator IQN %q (must start with iqn.)", q)
 		}
@@ -102,14 +115,14 @@ func (c *Coordinator) ListHosts() []Host {
 }
 
 // GetHost returns one host by name, or by uuid.
-func (c *Coordinator) GetHost(ref string) (Host, bool) {
+func (c *Coordinator) GetHost(ref string) (Host, error) {
 	c.mu.Lock()
 	defer c.mu.Unlock()
-	h := c.resolveHost(ref)
-	if h == nil {
-		return Host{}, false
+	h, err := c.resolveHost(ref)
+	if err != nil {
+		return Host{}, err
 	}
-	return copyHost(*h), true
+	return copyHost(*h), nil
 }
 
 // RenameHost changes a host's name, keeping its uuid, bindings and connections.
@@ -123,35 +136,35 @@ func (c *Coordinator) RenameHost(ctx context.Context, ref, newName string) (h Ho
 	c.mu.Lock()
 	defer c.mu.Unlock()
 
-	target := c.resolveHost(ref)
-	if target == nil {
-		return Host{}, notFound("host", ref)
+	target, err := c.resolveHost(ref)
+	if err != nil {
+		return Host{}, err
 	}
 	ev.set("resource_id", target.UUID, "old_name", target.Name)
 	if target.Name == newName {
+		if err := c.confirmRecorded(ctx); err != nil {
+			return Host{}, err
+		}
 		return copyHost(*target), nil
 	}
 	if c.hostByName(newName) != nil {
 		return Host{}, nameTaken("host", newName)
 	}
-	old := target.Name
+	if err := checkNewName(newName); err != nil {
+		return Host{}, err
+	}
 	if err := c.persistOnly(ctx, ev, func() error {
-		if t := c.hostByName(old); t != nil {
-			t.Name = newName
-		}
+		target.Name = newName
 		return nil
 	}); err != nil {
 		return Host{}, err
 	}
-	return copyHost(*c.hostByName(newName)), nil
+	return copyHost(*target), nil
 }
 
-// SetBindings replaces, adds to, or removes from a host's binding set.
-//
-// One entry point for all three because they share every hazard. Whatever the
-// shape of the request, what matters is which bindings are LOST: an initiator
-// that loses its ACL loses its access, and the kernel releases any reservation
-// whose holder loses its mapped LUN. Returns a warning when that happens.
+// SetBindings replaces, adds to, or removes from a host's bindings. An
+// initiator that is dropped loses its access, and the kernel releases any
+// reservation it holds; the warning says so.
 func (c *Coordinator) SetBindings(ctx context.Context, ref string, replace, add, remove []string) (h Host, warning string, err error) {
 	ev := c.beginOp(ctx, eventHostBindings, "ref", ref)
 	defer func() { ev.finish(err) }()
@@ -159,85 +172,54 @@ func (c *Coordinator) SetBindings(ctx context.Context, ref string, replace, add,
 	c.mu.Lock()
 	defer c.mu.Unlock()
 
-	host := c.resolveHost(ref)
-	if host == nil {
-		return Host{}, "", notFound("host", ref)
+	host, err := c.resolveHost(ref)
+	if err != nil {
+		return Host{}, "", err
 	}
 
 	ev.set("resource_name", host.Name, "resource_id", host.UUID)
 
-	next := append([]string(nil), host.Bindings.IQNs...)
+	next := slices.Clone(host.Bindings.IQNs)
 	if replace != nil {
-		next = append([]string(nil), replace...)
+		next = slices.Clone(replace)
 	}
 	for _, q := range add {
 		if !slices.Contains(next, q) {
 			next = append(next, q)
 		}
 	}
-	if len(remove) > 0 {
-		kept := next[:0]
-		for _, q := range next {
-			if !slices.Contains(remove, q) {
-				kept = append(kept, q)
-			}
-		}
-		next = kept
-	}
+	next = without(next, remove)
 	if err := c.checkIQNs(next, host.UUID); err != nil {
 		return Host{}, "", err
 	}
 
-	var dropped []string
-	for _, q := range host.Bindings.IQNs {
-		if !slices.Contains(next, q) {
-			dropped = append(dropped, q)
-		}
-	}
+	dropped := without(host.Bindings.IQNs, next)
 
-	// Ask BEFORE mutating: the reservation state being reported is the one
-	// that exists while these bindings still have their ACLs.
-	var warnings []string
+	// Read before the change, while these bindings still have their ACLs, but
+	// after any change still owed to the kernel, which may move a reservation.
+	if err := c.healIfDegraded(ctx, ev); err != nil {
+		return Host{}, "", err
+	}
+	var risks []*fenceRisk
 	if len(dropped) > 0 {
-		for _, cn := range c.st.Connections {
-			if cn.HostUUID != host.UUID {
-				continue
-			}
-			if w := c.fenceLossWarningFor(cn.ObjectUUID, dropped, "",
+		for _, cn := range c.connectionsOf(host.UUID) {
+			if r := c.fenceRiskOf(cn.ObjectUUID, dropped,
 				fmt.Sprintf("removing %s from host %q (object %s)",
-					strings.Join(dropped, ", "), host.Name, cn.ObjectUUID)); w != "" {
-				warnings = append(warnings, w)
+					strings.Join(dropped, ", "), host.Name, cn.ObjectUUID)); r != nil {
+				risks = append(risks, r)
 			}
 		}
 	}
-	// Logged before the commit, and returned on BOTH paths, for the reason
-	// Disconnect does the same: a reconcile failure inside commit arrives
-	// after the mutation is durable, so the ACLs are gone and the fence with
-	// them. An early return carrying only the error would drop the one signal
-	// this produces, on the path an operator is least likely to read closely
-	// because something else already failed.
-	warning = strings.Join(warnings, " | ")
-	if warning != "" {
-		// Attributed to this operation rather than emitted as a free-floating
-		// line. It is still logged BEFORE the commit, for the reason given
-		// above -- but as its own event carrying the request id, so a reader
-		// can join it to the operation that caused it even though the
-		// operation's own event has not been emitted yet.
-		c.logFenceReleased(ctx, warning, "host", host.Name, host.UUID)
-		ev.set("warning", warning)
-	}
 
-	uuid := host.UUID
-	var updated Host
-	if err := c.commit(ctx, ev, func() error {
-		t := c.host(uuid)
-		t.Bindings.IQNs = next
-		updated = *t
+	err = c.commit(ctx, ev, func() error {
+		host.Bindings.IQNs = next
 		return nil
-	}); err != nil {
+	})
+	warning = c.reportFenceRisks(ctx, ev, risks, "host", host.Name, host.UUID)
+	if err != nil {
 		return Host{}, warning, err
 	}
-	return copyHost(updated), warning, nil
+	return copyHost(*host), warning, nil
 }
 
 // DeleteHost removes a host. Refused while it has connections.
@@ -248,50 +230,28 @@ func (c *Coordinator) DeleteHost(ctx context.Context, ref string) (err error) {
 	c.mu.Lock()
 	defer c.mu.Unlock()
 
-	h := c.resolveHost(ref)
-	if h == nil {
-		return notFound("host", ref)
+	h, err := c.resolveHost(ref)
+	if err != nil {
+		return err
 	}
 	ev.set("resource_name", h.Name, "resource_id", h.UUID)
-	if len(c.connectionsOfHost(h.UUID)) > 0 {
+	if len(c.connectionsOf(h.UUID)) > 0 {
 		return statusErrCode(http.StatusConflict, CodeResourceConnected,
 			"host %q has connections; disconnect first", h.Name)
 	}
-	uuid := h.UUID
 	return c.commit(ctx, ev, func() error {
-		kept := c.st.Hosts[:0]
-		for _, x := range c.st.Hosts {
-			if x.UUID != uuid {
-				kept = append(kept, x)
-			}
-		}
-		c.st.Hosts = kept
+		c.st.Hosts = slices.DeleteFunc(c.st.Hosts, func(x *Host) bool { return x.UUID == h.UUID })
 		return nil
 	})
 }
 
-// connectionsOfHost returns every connection for a host. Caller must hold c.mu.
-func (c *Coordinator) connectionsOfHost(hostUUID string) []*Connection {
-	var out []*Connection
-	for _, cn := range c.st.Connections {
-		if cn.HostUUID == hostUUID {
-			out = append(out, cn)
-		}
-	}
-	return out
-}
-
-// Connect exports an object to a host at a LUN.
+// Connect exports an object to a host at a LUN. The caller has to choose the
+// LUN: in a cluster an object usually has to have the same one on every node,
+// which the appliance can't arrange one connection at a time.
 //
-// The LUN is required. The appliance does not assign one, unlike an array that
-// hands out the first free number: in a cluster the same object usually has to
-// appear at the same LUN on every node, and a number chosen per-connection
-// cannot promise that. Making the caller say which LUN it wants is the honest
-// version of a decision it has to make anyway.
-//
-// Safe to retry: connecting something already connected at that LUN returns
-// the same details rather than a conflict. created reports which of those
-// happened -- see [Coordinator.Create].
+// Repeating a connect at the same LUN returns the same details, with created
+// false. created is true with an error if the connection was made but the
+// object is held.
 func (c *Coordinator) Connect(ctx context.Context, kind Kind, objectRef, hostRef string, lun int, lunGiven bool) (info ConnInfo, created bool, err error) {
 	ev := c.beginOp(ctx, eventConnectionCreate,
 		"object_name", objectRef, "object_kind", string(kind), "host_name", hostRef)
@@ -303,18 +263,22 @@ func (c *Coordinator) Connect(ctx context.Context, kind Kind, objectRef, hostRef
 	c.mu.Lock()
 	defer c.mu.Unlock()
 
-	o := c.resolveObject(kind, objectRef)
-	if o == nil {
-		return ConnInfo{}, false, notFound(string(kind), objectRef)
+	o, err := c.resolveObject(kind, objectRef)
+	if err != nil {
+		return ConnInfo{}, false, err
 	}
-	if o.State != stateReady {
-		return ConnInfo{}, false, statusErrCode(http.StatusConflict, CodeUnsupportedState,
-			"%s %q is %s", o.Kind, o.Name, o.State)
+	if err := c.checkReady(ctx, o); err != nil {
+		return ConnInfo{}, false, err
 	}
 	ev.set("object_id", o.UUID, "wwn", o.WWN)
-	h := c.resolveHost(hostRef)
-	if h == nil {
-		return ConnInfo{}, false, notFound("host", hostRef)
+	if c.holds[o.UUID].clear == clearFailed {
+		return ConnInfo{}, false, statusErrCode(http.StatusConflict, CodeUnsupportedState,
+			"%s %q is not presented to any initiator until a clear of its reservation "+
+				"succeeds; re-run the clear, then connect it", o.Kind, o.Name)
+	}
+	h, err := c.resolveHost(hostRef)
+	if err != nil {
+		return ConnInfo{}, false, err
 	}
 	ev.set("host_id", h.UUID)
 	if !lunGiven {
@@ -330,12 +294,16 @@ func (c *Coordinator) Connect(ctx context.Context, kind Kind, objectRef, hostRef
 	for _, cn := range c.st.Connections {
 		if cn.ObjectUUID == o.UUID && cn.HostUUID == h.UUID {
 			if cn.LUN == lun {
+				if err := c.settle(ctx, ev); err != nil {
+					return ConnInfo{}, false, err
+				}
+				if err := c.checkHeld(o); err != nil {
+					return ConnInfo{}, false, err
+				}
 				return c.connInfo(o, cn.LUN), false, nil
 			}
-			// Already connected at a different LUN is not a retry. Remapping
-			// in place would change the device a live initiator is using, so
-			// it is refused, and the message names the LUN it actually has so
-			// the caller can reconcile without another round trip.
+			// Remapping would change the device under an initiator that is
+			// using it.
 			return ConnInfo{}, false, statusErrCode(http.StatusConflict, CodeConfigurationMismatch,
 				"%s %q is already connected to host %q at lun %d, not %d",
 				o.Kind, o.Name, h.Name, cn.LUN, lun)
@@ -346,23 +314,21 @@ func (c *Coordinator) Connect(ctx context.Context, kind Kind, objectRef, hostRef
 		}
 	}
 
-	objUUID, hostUUID := o.UUID, h.UUID
 	if err := c.commit(ctx, ev, func() error {
-		c.exportIndex(objUUID)
-		c.st.Connections = append(c.st.Connections,
-			&Connection{ObjectUUID: objUUID, HostUUID: hostUUID, LUN: lun})
-		return nil
+		return c.addConnection(o, &Connection{ObjectUUID: o.UUID, HostUUID: h.UUID, LUN: lun})
 	}); err != nil {
 		return ConnInfo{}, false, err
+	}
+	if err := c.checkHeld(o); err != nil {
+		return ConnInfo{}, true, err
 	}
 	return c.connInfo(o, lun), true, nil
 }
 
-// Disconnect withdraws an object from a host.
-//
-// Returns a warning when this releases a SCSI-3 reservation the host held. It
-// is not refused: an operator must be able to detach a host that may itself be
-// dead, which is the whole reason the warning exists rather than a refusal.
+// Disconnect withdraws an object from a host. It returns a warning, rather than
+// refusing, when this releases a SCSI-3 reservation the host held: it must be
+// possible to detach a host that is dead. Disconnecting what is not connected
+// succeeds.
 func (c *Coordinator) Disconnect(ctx context.Context, kind Kind, objectRef, hostRef string) (warning string, err error) {
 	ev := c.beginOp(ctx, eventConnectionDelete,
 		"object_name", objectRef, "object_kind", string(kind), "host_name", hostRef)
@@ -371,52 +337,33 @@ func (c *Coordinator) Disconnect(ctx context.Context, kind Kind, objectRef, host
 	c.mu.Lock()
 	defer c.mu.Unlock()
 
-	o := c.resolveObject(kind, objectRef)
-	if o == nil {
-		return "", notFound(string(kind), objectRef)
-	}
-	h := c.resolveHost(hostRef)
-	if h == nil {
-		return "", notFound("host", hostRef)
-	}
-	found := false
-	for _, cn := range c.st.Connections {
-		if cn.ObjectUUID == o.UUID && cn.HostUUID == h.UUID {
-			found = true
-			break
-		}
-	}
-	if !found {
-		// Already disconnected is a success: a caller retrying a disconnect it
-		// is not sure landed must not have to tell "it worked" apart from "it
-		// had already worked".
-		return "", nil
-	}
-	if err := c.healIfDegraded(ctx); err != nil {
+	o, err := c.resolveObject(kind, objectRef)
+	if err != nil {
 		return "", err
 	}
-
-	warning = c.fenceLossWarning(o.UUID, h.UUID)
-	if warning != "" {
-		c.logFenceReleased(ctx, warning, string(o.Kind), o.Name, o.UUID)
-		ev.set("warning", warning)
+	h, err := c.resolveHost(hostRef)
+	if err != nil {
+		return "", err
 	}
-	objUUID, hostUUID := o.UUID, h.UUID
-	if err := c.commit(ctx, ev, func() error {
-		kept := c.st.Connections[:0]
-		for _, cn := range c.st.Connections {
-			if cn.ObjectUUID == objUUID && cn.HostUUID == hostUUID {
-				continue
-			}
-			kept = append(kept, cn)
-		}
-		c.st.Connections = kept
+	if err := c.healIfDegraded(ctx, ev); err != nil {
+		return "", err
+	}
+	connected := func(cn *Connection) bool { return cn.ObjectUUID == o.UUID && cn.HostUUID == h.UUID }
+	if !slices.ContainsFunc(c.st.Connections, connected) {
+		return "", c.confirmRecorded(ctx)
+	}
+
+	var risks []*fenceRisk
+	if r := c.fenceRiskOf(o.UUID, h.Bindings.IQNs,
+		fmt.Sprintf("disconnecting host %q from object %s", h.Name, o.UUID)); r != nil {
+		risks = append(risks, r)
+	}
+	err = c.commit(ctx, ev, func() error {
+		c.st.Connections = slices.DeleteFunc(c.st.Connections, connected)
 		c.pruneExports()
 		return nil
-	}); err != nil {
-		return warning, err
-	}
-	return warning, nil
+	})
+	return c.reportFenceRisks(ctx, ev, risks, string(o.Kind), o.Name, o.UUID), err
 }
 
 // ConnectionView is one connection as a caller sees it: names, not just UUIDs.
@@ -431,58 +378,48 @@ type ConnectionView struct {
 	Wwid       string `json:"wwid"`
 }
 
-// ListConnections returns current connections, optionally filtered by object
-// or host (empty means no filter on that field).
-//
-// objectKind narrows which namespace objectRef is looked up in. Empty means
-// either, which is a convenience and not a guess: volumes and snapshots have
-// separate namespaces, so one name can identify two different objects, and
-// this REFUSES an ambiguous reference rather than picking one. It used to try
-// volumes first and answer with that object's connections, which reported the
-// snapshot as having none -- a wrong answer that looked like a right one, and
-// the caller had no way to tell.
-//
-// Derived from the persisted desired state rather than from configfs: the db
-// is what the appliance intends, and a caller reconciling against the kernel
-// instead would read a transient mid-reconcile disagreement as a real one.
+// ListConnections returns the recorded connections, optionally only those of
+// one object or host. An empty objectKind looks for objectRef among volumes and
+// snapshots, and refuses a name that is both.
 func (c *Coordinator) ListConnections(objectRef string, objectKind Kind, hostRef string) ([]ConnectionView, error) {
 	c.mu.Lock()
 	defer c.mu.Unlock()
 
 	var wantObj, wantHost string
 	if objectRef != "" {
+		kinds := []Kind{objectKind}
 		switch objectKind {
 		case KindVolume, KindSnapshot:
-			o := c.resolveObject(objectKind, objectRef)
-			if o == nil {
-				return []ConnectionView{}, nil
-			}
-			wantObj = o.UUID
 		case "":
-			vol := c.resolveObject(KindVolume, objectRef)
-			snap := c.resolveObject(KindSnapshot, objectRef)
-			switch {
-			case vol != nil && snap != nil:
-				// Only reachable by NAME: a uuid resolves in at most one
-				// namespace, so it never lands here.
-				return nil, statusErrCode(http.StatusBadRequest, CodeInvalidInput,
-					"%q names both a volume and a snapshot; say which with object_kind", objectRef)
-			case vol != nil:
-				wantObj = vol.UUID
-			case snap != nil:
-				wantObj = snap.UUID
-			default:
-				return []ConnectionView{}, nil
-			}
+			kinds = []Kind{KindVolume, KindSnapshot}
 		default:
 			return nil, statusErrCode(http.StatusBadRequest, CodeInvalidInput,
 				"unknown object_kind %q (use %q or %q)", objectKind, KindVolume, KindSnapshot)
 		}
+		for _, kind := range kinds {
+			o, err := c.resolveObject(kind, objectRef)
+			switch {
+			case isNotFound(err):
+				continue
+			case err != nil:
+				return nil, err
+			case wantObj != "":
+				return nil, statusErrCode(http.StatusBadRequest, CodeInvalidInput,
+					"%q names both a volume and a snapshot; say which with object_kind", objectRef)
+			}
+			wantObj = o.UUID
+		}
+		if wantObj == "" {
+			return []ConnectionView{}, nil
+		}
 	}
 	if hostRef != "" {
-		h := c.resolveHost(hostRef)
-		if h == nil {
+		h, err := c.resolveHost(hostRef)
+		if isNotFound(err) {
 			return []ConnectionView{}, nil
+		}
+		if err != nil {
+			return nil, err
 		}
 		wantHost = h.UUID
 	}
@@ -495,22 +432,30 @@ func (c *Coordinator) ListConnections(objectRef string, objectKind Kind, hostRef
 		if wantHost != "" && cn.HostUUID != wantHost {
 			continue
 		}
-		v := ConnectionView{
-			ObjectUUID: cn.ObjectUUID,
+		o := c.object(cn.ObjectUUID)
+		out = append(out, ConnectionView{
+			Object:     o.Name,
+			ObjectUUID: o.UUID,
+			ObjectKind: o.Kind,
+			Host:       c.host(cn.HostUUID).Name,
 			HostUUID:   cn.HostUUID,
 			LUN:        cn.LUN,
 			TargetIQN:  c.cfg.TargetIQN,
-		}
-		// A connection whose object or host is missing is still reported: it
-		// is real, it is in the db, and hiding it would make an inconsistency
-		// invisible to the one call that could show it.
-		if o := c.object(cn.ObjectUUID); o != nil {
-			v.Object, v.ObjectKind, v.Wwid = o.Name, o.Kind, Wwid(o.WWN)
-		}
-		if h := c.host(cn.HostUUID); h != nil {
-			v.Host = h.Name
-		}
-		out = append(out, v)
+			Wwid:       Wwid(o.WWN),
+		})
 	}
 	return out, nil
+}
+
+// iqnOwner returns the host UUID that owns iqn (excluding exceptHost), or "".
+func (c *Coordinator) iqnOwner(iqn, exceptHost string) string {
+	for _, h := range c.st.Hosts {
+		if h.UUID == exceptHost {
+			continue
+		}
+		if slices.Contains(h.Bindings.IQNs, iqn) {
+			return h.UUID
+		}
+	}
+	return ""
 }

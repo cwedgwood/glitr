@@ -1,15 +1,12 @@
 package appliance
 
-import "net/http"
+import (
+	"fmt"
+	"net/http"
+)
 
-// Machine-readable error codes.
-//
-// The human-readable message stays, and stays first: it is what an operator
-// reads. The code is what a program branches on, because branching on prose
-// means a reworded message silently changes behaviour.
-//
-// These are NOT frozen. They are a compatibility surface for callers that want
-// one, added while there are few enough callers to change them.
+// Error codes, for a program to branch on. The message is for a person, and its
+// wording can change.
 const (
 	CodeNotFound              = "not_found"
 	CodeAlreadyExists         = "already_exists"
@@ -22,36 +19,30 @@ const (
 	CodeInternal              = "internal"
 	CodeNameTaken             = "name_taken"
 	CodeLUNRequired           = "lun_required"
-	// CodeClearUnverified means a clear-reservation tore the backstore down
-	// but could not PROVE the reservation is gone. Distinct from a plain
-	// failure: something was done, and the result is unknown.
+	CodeMethodNotAllowed      = "method_not_allowed"
+	// CodeClearUnverified means that a clear removed the backstore, and could
+	// not prove that the reservation is gone.
 	CodeClearUnverified = "clear_unverified"
-	// CodeFenceDropped means a clear-reservation did not complete, but the
-	// reservation was already released before it failed. Its own code
-	// because it is the one failure a caller must NOT read as "still fenced".
+	// CodeFenceDropped means that a clear failed after the reservation was
+	// released, so the object is not fenced.
 	CodeFenceDropped = "fence_dropped"
-	// CodeFenceUnknown means a clear-reservation failed AND the fence state
-	// could not be established. Distinct from both of the above: the caller
-	// must not read it as "still fenced" OR as "dropped", and must go and
-	// look. Previously these returned a bare error and reached clients as
-	// "internal", indistinguishable from a nil dereference.
+	// CodeFenceUnknown means that a clear failed, and that whether the object
+	// is still fenced could not be established.
 	CodeFenceUnknown = "fence_unknown"
+	// CodeReservationHeld means the object is offline because a reservation it
+	// had may not be in force. Retrying does not help.
+	CodeReservationHeld = "reservation_held"
 )
 
-// codeForStatus is the default code for an HTTP status, so every error carries
-// one without every call site having to name it.
-//
-// A default rather than a requirement because the alternative is worse: if the
-// code had to be supplied everywhere, the sites that were never updated would
-// send no code at all, and a caller cannot tell "no code" from "a code I do
-// not recognise". A slightly coarse code beats a missing one; the sites where
-// the distinction matters override it.
+// codeForStatus is the code of an error that has no more specific one.
 func codeForStatus(status int) string {
 	switch status {
 	case http.StatusNotFound:
 		return CodeNotFound
 	case http.StatusBadRequest:
 		return CodeInvalidInput
+	case http.StatusMethodNotAllowed:
+		return CodeMethodNotAllowed
 	case http.StatusConflict:
 		return CodeUnsupportedState
 	case http.StatusServiceUnavailable:
@@ -61,12 +52,43 @@ func codeForStatus(status int) string {
 	}
 }
 
-// statusErrCode is statusErr with an explicit machine-readable code, for the
-// cases a caller has to tell apart. The 409s are the reason this exists: a
-// duplicate create, an occupied LUN and a still-connected resource are all
-// conflicts, and a controller does something different for each.
+// statusErrCode is statusErr with a code.
 func statusErrCode(status int, code, format string, a ...any) error {
 	e := statusErr(status, format, a...).(*StatusError)
 	e.Reason = code
 	return e
+}
+
+// StatusError is an error with an HTTP status. Any other error is a 500.
+type StatusError struct {
+	Code int // HTTP status
+	Msg  string
+	// Reason is the error's code. Empty means the one for the status.
+	Reason string
+	// Err is the cause, if there is one to match with errors.Is.
+	Err error
+}
+
+func (e *StatusError) Unwrap() error { return e.Err }
+
+// ErrorCode returns the error's code, which is never empty.
+func (e *StatusError) ErrorCode() string {
+	if e.Reason != "" {
+		return e.Reason
+	}
+	return codeForStatus(e.Code)
+}
+
+func (e *StatusError) Error() string { return e.Msg }
+
+// statusErrWrap is statusErrCode with a cause.
+func statusErrWrap(status int, reason string, cause error, format string, a ...any) error {
+	e := statusErr(status, format, a...).(*StatusError)
+	e.Reason = reason
+	e.Err = cause
+	return e
+}
+
+func statusErr(code int, format string, a ...any) error {
+	return &StatusError{Code: code, Msg: fmt.Sprintf(format, a...)}
 }

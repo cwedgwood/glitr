@@ -2,6 +2,7 @@ package appliance
 
 import (
 	"context"
+	"net/http"
 	"os"
 	"path/filepath"
 	"strings"
@@ -146,8 +147,7 @@ func TestSamePortalSetIsOrderIndependent(t *testing.T) {
 // success -- having made the fabric unreachable, with no way back through the
 // same API.
 func TestSetPortalsRefusesToRemoveEveryPortal(t *testing.T) {
-	t.Chdir(t.TempDir()) // so a stray write lands somewhere disposable
-	c := &Coordinator{cfg: Config{TargetIQN: "iqn.2026-01.dev.glitr:t"}}
+	c := bareCoordinator(t)
 	if _, err := c.SetPortals(context.Background(), nil); err == nil {
 		t.Fatal("accepted an empty portal list")
 	} else if !strings.Contains(err.Error(), "every portal") {
@@ -155,8 +155,8 @@ func TestSetPortalsRefusesToRemoveEveryPortal(t *testing.T) {
 	}
 
 	// The negative control: a non-empty list must not be refused BY THIS
-	// GUARD. It fails later here (a bare Coordinator has no database path),
-	// so assert on which failure it is, not merely that one happened.
+	// GUARD. It fails later here (there is no target to change), so assert on
+	// which failure it is, not merely that one happened.
 	p, _ := lio.ParsePortal("10.10.0.1:3260")
 	if _, err := c.SetPortals(context.Background(), []lio.Portal{p}); err != nil &&
 		strings.Contains(err.Error(), "every portal") {
@@ -200,8 +200,8 @@ func TestAdoptPortalsPrecedence(t *testing.T) {
 	if !samePortalSet(c.st.Portals, mk("10.10.0.1:3260")) {
 		t.Errorf("did not adopt the flag: %v", c.st.Portals)
 	}
-	if c.portalFlagIgnored != "" {
-		t.Errorf("warned about a flag it just adopted: %q", c.portalFlagIgnored)
+	if c.HealthSnapshot().PortalFlagIgnored != "" {
+		t.Errorf("warned about a flag it just adopted: %q", c.HealthSnapshot().PortalFlagIgnored)
 	}
 	if _, err := os.Stat(c.dbPath); err != nil {
 		t.Errorf("adoption was not persisted, so it would re-adopt every boot: %v", err)
@@ -212,8 +212,8 @@ func TestAdoptPortalsPrecedence(t *testing.T) {
 	if err := c.adoptPortals(); err != nil {
 		t.Fatal(err)
 	}
-	if c.portalFlagIgnored != "" {
-		t.Errorf("warned when flag and record agree: %q", c.portalFlagIgnored)
+	if c.HealthSnapshot().PortalFlagIgnored != "" {
+		t.Errorf("warned when flag and record agree: %q", c.HealthSnapshot().PortalFlagIgnored)
 	}
 
 	// 3. A record that DISAGREES wins, and the disagreement is REPORTED. This
@@ -226,13 +226,13 @@ func TestAdoptPortalsPrecedence(t *testing.T) {
 	if !samePortalSet(c.portals(), mk("[fd00::1]:3260")) {
 		t.Errorf("the flag overrode the record: %v", c.portals())
 	}
-	if c.portalFlagIgnored == "" {
+	if c.HealthSnapshot().PortalFlagIgnored == "" {
 		t.Fatal("the record silently overrode the flag with no warning")
 	}
 	for _, must := range []string{"10.10.0.1:3260", "fd00::1", "appliance.json"} {
-		if !strings.Contains(c.portalFlagIgnored, must) {
+		if !strings.Contains(c.HealthSnapshot().PortalFlagIgnored, must) {
 			t.Errorf("the warning omits %q, so it does not say what to do: %q",
-				must, c.portalFlagIgnored)
+				must, c.HealthSnapshot().PortalFlagIgnored)
 		}
 	}
 
@@ -242,8 +242,8 @@ func TestAdoptPortalsPrecedence(t *testing.T) {
 	if err := c.adoptPortals(); err != nil {
 		t.Fatal(err)
 	}
-	if c.portalFlagIgnored != "" {
-		t.Errorf("a reordering was reported as a disagreement: %q", c.portalFlagIgnored)
+	if c.HealthSnapshot().PortalFlagIgnored != "" {
+		t.Errorf("a reordering was reported as a disagreement: %q", c.HealthSnapshot().PortalFlagIgnored)
 	}
 }
 
@@ -293,6 +293,108 @@ func TestOpenRefusesNilDependencies(t *testing.T) {
 		t.Fatal("Open accepted a nil lio manager")
 	} else if !strings.Contains(err.Error(), "nil lio manager") {
 		t.Errorf("refusal does not name the problem: %v", err)
+	}
+}
+
+// portalTree is a coordinator over a target tree where moving off "keep"
+// fails: its directory is not empty, so the prune cannot remove it. Every
+// other step a portal change takes works on a plain directory.
+func portalTree(t *testing.T, keep lio.Portal) *Coordinator {
+	t.Helper()
+	c := bareCoordinator(t)
+	root := t.TempDir()
+	c.lio = lio.New(configfs.New(root))
+	tpg := filepath.Join(root, "iscsi", c.cfg.TargetIQN, "tpgt_1")
+	for _, d := range []string{"lun", "acls", "attrib", "param", "np/" + keep.String() + "/busy"} {
+		if err := os.MkdirAll(filepath.Join(tpg, d), 0o755); err != nil {
+			t.Fatal(err)
+		}
+	}
+	files := map[string]string{"enable": "1"}
+	for k, v := range c.desiredLIO().Targets[0].TPGs[0].Attributes {
+		files["attrib/"+k] = v
+	}
+	for name, v := range files {
+		if err := os.WriteFile(filepath.Join(tpg, name), []byte(v+"\n"), 0o644); err != nil {
+			t.Fatal(err)
+		}
+	}
+	return c
+}
+
+// Startup refuses to run on a portal list the kernel rejects, so a rejected
+// list left on record takes the target down at the next restart.
+func TestARejectedPortalListIsNotLeftOnRecord(t *testing.T) {
+	good, bad := p("10.0.0.1", 3260), p("10.0.0.2", 3260)
+	c := portalTree(t, good)
+	c.st.Portals = []lio.Portal{good}
+	if err := c.persist(context.Background(), nil); err != nil {
+		t.Fatal(err)
+	}
+	before, err := os.Stat(c.dbPath)
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	_, err = c.SetPortals(context.Background(), []lio.Portal{bad})
+	assertCode(t, err, http.StatusConflict, CodeUnsupportedState)
+	// Not even briefly: a crash could have come before it was put back.
+	if after, err := os.Stat(c.dbPath); err != nil || !os.SameFile(before, after) {
+		t.Errorf("the database was rewritten for a list the kernel rejected (%v)", err)
+	}
+	if !samePortalSet(c.portals(), []lio.Portal{good}) {
+		t.Errorf("portals = %v, want the previous list", c.portals())
+	}
+	if c.lastReconcileErr != nil {
+		t.Errorf("the kernel was not returned to the previous list: %v", c.lastReconcileErr)
+	}
+}
+
+// A list that works but cannot be recorded would be gone after a restart.
+func TestAnUnrecordedPortalListIsTakenBackOut(t *testing.T) {
+	good, next := p("10.0.0.1", 3260), p("10.0.0.2", 3260)
+	c := portalTree(t, next)
+	c.st.Portals = []lio.Portal{good}
+	blockPersist(t, c)
+
+	_, err := c.SetPortals(context.Background(), []lio.Portal{next})
+	assertCode(t, err, http.StatusConflict, CodeUnsupportedState)
+	if !samePortalSet(c.portals(), []lio.Portal{good}) {
+		t.Errorf("portals = %v, want the recorded list", c.portals())
+	}
+}
+
+// A first start whose -portals the kernel rejects must leave the flag free to
+// be corrected.
+func TestARejectedFirstPortalListIsNotRecorded(t *testing.T) {
+	c := portalTree(t, p("10.0.0.1", 3260))
+	cfg := Config{TargetIQN: c.cfg.TargetIQN, Portals: []lio.Portal{p("10.0.0.2", 3260)},
+		MachineIDPath: machineIDFile(t, machineA)}
+	root := filepath.Dir(c.dbPath)
+
+	if _, err := Open(root, c.store, c.lio, cfg); err == nil {
+		t.Fatal("setup: the portal list must be one that cannot be applied")
+	}
+	if got := readDB(t, root).Portals; len(got) != 0 {
+		t.Errorf("recorded portals = %v after the kernel rejected them", got)
+	}
+}
+
+// A recorded portal the kernel refuses must be replaceable over the API: the
+// refusal is what leaves the appliance degraded.
+func TestABadRecordedPortalCanBeReplaced(t *testing.T) {
+	good, bad := p("10.0.0.1", 3260), p("10.0.0.2", 3260)
+	c := portalTree(t, good)
+	c.st.Portals = []lio.Portal{bad}
+	if err := c.commit(context.Background(), nil, func() error { return nil }); err == nil {
+		t.Fatal("setup: the recorded portal must be one that cannot be applied")
+	}
+
+	if _, err := c.SetPortals(context.Background(), []lio.Portal{good}); err != nil {
+		t.Fatalf("the list that repairs it was refused: %v", err)
+	}
+	if c.lastReconcileErr != nil {
+		t.Errorf("still degraded: %v", c.lastReconcileErr)
 	}
 }
 

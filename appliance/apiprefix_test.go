@@ -11,16 +11,15 @@ import (
 // The REST surface is served under APIPrefix and nowhere else.
 //
 // This is a contract an external client codes against, so it is worth pinning
-// rather than leaving to the handlers' own tests: those all build their
-// request with APIPrefix, so a change to the mount point would move them in
-// lockstep and assert nothing.
+// as a literal: the handlers' own tests build their requests with APIPrefix, so
+// they would follow a change to the mount point.
 func TestAPIIsServedOnlyUnderTheVersionPrefix(t *testing.T) {
 	h := Handler(&Coordinator{})
 
 	rec := httptest.NewRecorder()
-	h.ServeHTTP(rec, httptest.NewRequest(http.MethodGet, APIPrefix+"/health", nil))
+	h.ServeHTTP(rec, httptest.NewRequest(http.MethodGet, "/v1/health", nil))
 	if rec.Code != http.StatusOK {
-		t.Errorf("%s/health = %d, want %d", APIPrefix, rec.Code, http.StatusOK)
+		t.Errorf("/v1/health = %d, want %d", rec.Code, http.StatusOK)
 	}
 }
 

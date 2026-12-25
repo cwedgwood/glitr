@@ -121,12 +121,12 @@ func TestRecordedIQNWinsOverTheFlag(t *testing.T) {
 	if again.st.TargetIQN != recorded {
 		t.Errorf("the record must not be overwritten: %q", again.st.TargetIQN)
 	}
-	if again.iqnFlagIgnored == "" {
+	if again.HealthSnapshot().IQNFlagIgnored == "" {
 		t.Error("ignoring the flag must be REPORTED; an operator who edited the unit " +
 			"file and restarted has to be told nothing happened")
 	}
-	if !strings.Contains(again.iqnFlagIgnored, recorded) {
-		t.Errorf("the report must name the IQN actually in use: %q", again.iqnFlagIgnored)
+	if !strings.Contains(again.HealthSnapshot().IQNFlagIgnored, recorded) {
+		t.Errorf("the report must name the IQN actually in use: %q", again.HealthSnapshot().IQNFlagIgnored)
 	}
 }
 
@@ -210,6 +210,25 @@ func TestAMachineThatGainsAnIDAdoptsIt(t *testing.T) {
 	}
 }
 
+// A blank ID is what a clone has before systemd writes it a new one. Recording
+// that would let the new ID be adopted as if there had never been another.
+func TestALostMachineIDIsNotForgotten(t *testing.T) {
+	root := t.TempDir()
+	c := identityAt(t, root, machineA, Config{})
+	if err := c.adoptIdentity(); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Remove(c.cfg.MachineIDPath); err != nil {
+		t.Fatal(err)
+	}
+	if err := c.adoptIdentity(); err == nil {
+		t.Error("a machine that cannot be identified must not serve a recorded identity")
+	}
+	if got := readDB(t, root).MachineID; got != machineA {
+		t.Errorf("recorded machine = %q, want %q", got, machineA)
+	}
+}
+
 func TestReadMachineID(t *testing.T) {
 	dir := t.TempDir()
 	missing := filepath.Join(dir, "absent")
@@ -248,6 +267,43 @@ func TestReadMachineID(t *testing.T) {
 	}
 }
 
+// liveTargets is a kernel tree serving the named targets. Staged as directories
+// rather than through Sync: enabling a TPG writes an attribute file the kernel
+// creates and a temp dir does not.
+func liveTargets(t *testing.T, iqns ...string) *lio.Manager {
+	t.Helper()
+	root := t.TempDir()
+	for _, iqn := range iqns {
+		tpg := filepath.Join(root, "iscsi", iqn, "tpgt_1")
+		for _, d := range []string{"np", "lun", "acls"} {
+			if err := os.MkdirAll(filepath.Join(tpg, d), 0o755); err != nil {
+				t.Fatal(err)
+			}
+		}
+		if err := os.WriteFile(filepath.Join(tpg, "enable"), []byte("1\n"), 0o644); err != nil {
+			t.Fatal(err)
+		}
+	}
+	return lio.New(configfs.New(root))
+}
+
+// A new name destroys the target being served, so it is not taken while what
+// is being served is unknown.
+func TestAnUnknownLiveTargetIsNotRenamed(t *testing.T) {
+	for name, m := range map[string]*lio.Manager{
+		"unreadable": lio.New(configfs.New(filepath.Join(t.TempDir(), "absent"))),
+		"ambiguous":  liveTargets(t, "iqn.2026-01.dev.glitr:one", "iqn.2026-01.dev.glitr:two"),
+	} {
+		t.Run(name, func(t *testing.T) {
+			c := identityAt(t, t.TempDir(), machineA, Config{})
+			c.lio = m
+			if err := c.adoptIdentity(); err == nil {
+				t.Errorf("took the name %q", c.st.TargetIQN)
+			}
+		})
+	}
+}
+
 // TestUpgradeAdoptsTheLiveTarget: an appliance that predates the recorded IQN,
 // restarting into a build that has it. It already has a name and initiators
 // are logged in to it, so deriving a fresh one would rename the target --
@@ -257,23 +313,7 @@ func TestUpgradeAdoptsTheLiveTarget(t *testing.T) {
 	const live = "iqn.2026-01.dev.glitr:appliance"
 	root := t.TempDir()
 	c := identityAt(t, root, machineA, Config{})
-
-	// A kernel tree with exactly one target in it, which is what an appliance
-	// that has been serving looks like. Staged as directories rather than
-	// through Sync: enabling a TPG writes an attribute file the kernel
-	// creates and a temp dir does not, and a test that skipped itself over
-	// that would assert nothing.
-	cfgRoot := t.TempDir()
-	tpg := filepath.Join(cfgRoot, "iscsi", live, "tpgt_1")
-	for _, d := range []string{"np", "lun", "acls"} {
-		if err := os.MkdirAll(filepath.Join(tpg, d), 0o755); err != nil {
-			t.Fatal(err)
-		}
-	}
-	if err := os.WriteFile(filepath.Join(tpg, "enable"), []byte("1\n"), 0o644); err != nil {
-		t.Fatal(err)
-	}
-	c.lio = lio.New(configfs.New(cfgRoot))
+	c.lio = liveTargets(t, live)
 	if got, err := c.lio.Discover(); err != nil || len(got.Targets) != 1 {
 		t.Fatalf("the fixture must present exactly one live target: %d, %v",
 			len(got.Targets), err)

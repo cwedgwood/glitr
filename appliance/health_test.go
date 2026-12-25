@@ -9,79 +9,133 @@ import (
 	"net/http"
 	"net/http/httptest"
 	"os"
+	"reflect"
+	"slices"
+	"strconv"
 	"sync"
 	"testing"
 	"time"
+
+	"github.com/cwedgwood/glitr/applog"
+	"github.com/cwedgwood/glitr/lio"
 )
 
-// TestHealthSnapshotIsAtomic is the regression test for the torn read the
-// round-2 panel flagged: /health took two separate lock acquisitions
-// (Healthy() then PRUnbound()), so a reconcile landing between them could pair
-// an older verdict with a newer warning.
+// blockedLog is a log writer that never returns until release is closed.
+type blockedLog struct{ release chan struct{} }
+
+func (b blockedLog) Write(p []byte) (int, error) { <-b.release; return len(p), nil }
+
+// TestABlockedAccessLogDoesNotHoldUpAProbe: a degraded probe is logged as an
+// error, and must be answered first. Two probes, because the first one's
+// connection stays blocked and must not be reused.
+func TestABlockedAccessLogDoesNotHoldUpAProbe(t *testing.T) {
+	c := bareCoordinator(t)
+	c.lastReconcileErr = errors.New("configfs is unreachable")
+	c.publish(context.Background(), nil)
+	log := blockedLog{make(chan struct{})}
+	l, _, err := applog.New(applog.Options{Out: log})
+	if err != nil {
+		t.Fatal(err)
+	}
+	srv := httptest.NewServer(applog.AccessLog(l, Handler(c)))
+	defer srv.Close()
+	defer close(log.release)
+
+	client := &http.Client{Timeout: 5 * time.Second}
+	for i := range 2 {
+		resp, err := client.Get(srv.URL + APIPrefix + "/health")
+		if err != nil {
+			t.Fatalf("probe %d: %v", i, err)
+		}
+		body, err := io.ReadAll(resp.Body)
+		resp.Body.Close()
+		if err != nil || resp.StatusCode != http.StatusServiceUnavailable {
+			t.Fatalf("probe %d: HTTP %d %q, %v", i, resp.StatusCode, body, err)
+		}
+	}
+}
+
+// TestHealthSnapshotIsAtomic: a verdict must never be served with warnings
+// from another generation. An "ok" beside the previous generation's warnings
+// would hide a reservation that is no longer in effect.
 //
-// It also covers the non-atomic PUBLICATION the round-2 panel flagged
-// separately: a reconcile announced success, then walked configfs to verify
-// fencing state, then published the warnings, so /health paired a fresh "ok"
-// with the previous generation's warnings for the length of a kernel walk --
-// the fail-open direction in the signal that reports fencing.
-//
-// It drives concurrent writers and asserts the pair is always self-consistent:
-// this appliance only publishes PR warnings from a reconcile that succeeded,
-// so "degraded with warnings from the same generation" is the combination that
-// must never appear torn.
+// Each generation is a good reconcile, which publishes its number in every
+// warning, then a failed one, which publishes it as the detail and leaves the
+// warnings alone. So the numbers in a snapshot always agree, and once a
+// generation has been seen degraded only a later one can be ok.
 func TestHealthSnapshotIsAtomic(t *testing.T) {
-	// The publishers log each newly-seen warning, and this writer alternates
-	// thousands of times, so every publish looks new.
+	// Every publish carries a newly-seen warning, and each is logged.
 	log.SetOutput(io.Discard)
 	t.Cleanup(func() { log.SetOutput(os.Stderr) })
 
 	c := &Coordinator{}
+	publish := func(gen int) {
+		s := []string{strconv.Itoa(gen)}
+		c.noteReconciled(context.Background(), "full", lio.Report{}, nil, s, s, nil)
+		c.noteReconciled(context.Background(), "full", lio.Report{}, errors.New(s[0]), nil, nil, nil)
+	}
+	publish(1)
 
-	var wg sync.WaitGroup
 	stop := make(chan struct{})
-
-	// Writer: flip between the two states a reconcile can leave behind,
-	// THROUGH THE PRODUCTION PUBLISHERS.
-	//
-	// This is the point of the test and it used to be wrong: the writer set
-	// healthErr and prUnbound together under one lock it took itself, which is
-	// exactly what production did NOT do. Production published the verdict,
-	// then walked configfs, then published the warnings -- three acquisitions
-	// -- so the test passed while proving nothing about the code path it
-	// exists for. An assertion that cannot fail for the reason it claims.
+	var wg sync.WaitGroup
 	wg.Go(func() {
-		for i := 0; ; i++ {
+		for gen := 2; ; gen++ {
 			select {
 			case <-stop:
 				return
 			default:
-			}
-			if i%2 == 0 {
-				c.publishReconcile(context.Background(), nil, []string{"vol_a: not in effect"}, nil, nil, nil)
-			} else {
-				c.publishReconcile(context.Background(), errors.New("reconcile failed"), nil, nil, nil, nil)
+				publish(gen)
 			}
 		}
 	})
+	defer wg.Wait()
+	defer close(stop)
 
-	// Reader: every snapshot must match one of the two written states, never
-	// a mixture of both.
+	degradedAt := 0
 	for range 20000 {
 		h := c.HealthSnapshot()
-		if h.Degraded && len(h.PRUnbound) > 0 {
-			close(stop)
-			wg.Wait()
-			t.Fatalf("torn snapshot: degraded=%v with %d warning(s) — the two halves "+
-				"came from different generations", h.Degraded, len(h.PRUnbound))
+		if len(h.PRUnbound) != 1 || !slices.Equal(h.PRUnbound, h.PRStranded) {
+			t.Fatalf("torn snapshot: unbound %v with stranded %v", h.PRUnbound, h.PRStranded)
 		}
-		if !h.Degraded && h.Detail != "" {
-			close(stop)
-			wg.Wait()
-			t.Fatalf("torn snapshot: not degraded but carries detail %q", h.Detail)
+		gen, err := strconv.Atoi(h.PRUnbound[0])
+		if err != nil {
+			t.Fatal(err)
+		}
+		switch {
+		case h.Degraded && h.Detail != h.PRUnbound[0]:
+			t.Fatalf("torn snapshot: verdict of generation %s with the warnings of %d", h.Detail, gen)
+		case h.Degraded:
+			degradedAt = gen
+		case h.Detail != "" || gen <= degradedAt:
+			t.Fatalf("torn snapshot: ok (detail %q) with the warnings of generation %d, "+
+				"already seen degraded at %d", h.Detail, gen, degradedAt)
 		}
 	}
-	close(stop)
-	wg.Wait()
+}
+
+// Every caller owns the lists it is given.
+func TestChangingAHealthSnapshotChangesNoOther(t *testing.T) {
+	c := &Coordinator{}
+	eachList := func(h *Health, do func(name string, l reflect.Value)) {
+		v := reflect.ValueOf(h).Elem()
+		for i := range v.NumField() {
+			if v.Field(i).Kind() == reflect.Slice {
+				do(v.Type().Field(i).Name, v.Field(i))
+			}
+		}
+	}
+	var h Health
+	eachList(&h, func(_ string, l reflect.Value) { l.Set(reflect.ValueOf([]string{"as published"})) })
+	c.health.Store(&h)
+
+	got := c.HealthSnapshot()
+	eachList(&got, func(_ string, l reflect.Value) { l.Index(0).SetString("changed") })
+	again := c.HealthSnapshot()
+	eachList(&again, func(name string, l reflect.Value) {
+		if s := l.Index(0).String(); s != "as published" {
+			t.Errorf("%s of the next snapshot is %q", name, s)
+		}
+	})
 }
 
 // TestRecheckPRSkipsWhenBusy: the periodic re-verify must not queue behind an
@@ -107,6 +161,31 @@ func TestRecheckPRSkipsWhenBusy(t *testing.T) {
 	c.mu.Unlock()
 }
 
+// TestRecheckPRKeepsWarningsWhileDegraded: the failed reconcile kept the last
+// established warnings, and a tree that does not match the db cannot refute them.
+func TestRecheckPRKeepsWarningsWhileDegraded(t *testing.T) {
+	c, _, _ := stageHolderAt(t, "")
+	ctx := context.Background()
+	c.noteReconciled(ctx, "full", lio.Report{}, nil, []string{"vol-1: not in effect"}, nil, nil)
+	checked := c.HealthSnapshot().CheckedAt
+	c.noteReconciled(ctx, "full", lio.Report{}, errors.New("configfs write failed"), nil, nil, nil)
+
+	c.RecheckPR(ctx)
+	h := c.HealthSnapshot()
+	if len(h.PRUnbound) != 1 {
+		t.Errorf("pr_unbound = %q, want the warning kept", h.PRUnbound)
+	}
+	if !h.CheckedAt.Equal(checked) {
+		t.Error("nothing was established, so pr_checked_at must not advance")
+	}
+
+	c.lastReconcileErr = nil
+	c.RecheckPR(ctx)
+	if got := c.HealthSnapshot(); len(got.PRUnbound) != 0 {
+		t.Errorf("pr_unbound = %q after recovery, want it rechecked", got.PRUnbound)
+	}
+}
+
 // TestHealthSnapshotReportsCheckTime: "no pr_unbound" is ambiguous between
 // "checked, nothing wrong" and "never successfully checked" once the check is
 // periodic rather than per-request, so the timestamp has to be exposed.
@@ -116,9 +195,7 @@ func TestHealthSnapshotReportsCheckTime(t *testing.T) {
 		t.Errorf("a coordinator that has never checked must report a zero time, got %v", got.CheckedAt)
 	}
 	now := time.Now()
-	c.healthMu.Lock()
-	c.prCheckedAt = now
-	c.healthMu.Unlock()
+	c.publish(context.Background(), func(h *Health) { h.CheckedAt = now })
 	if got := c.HealthSnapshot(); !got.CheckedAt.Equal(now) {
 		t.Errorf("CheckedAt = %v, want %v", got.CheckedAt, now)
 	}
@@ -150,9 +227,7 @@ func TestHealthCheckedAtDiscriminatesWithinASecond(t *testing.T) {
 	var rendered []string
 	for _, at := range times {
 		c := &Coordinator{}
-		c.healthMu.Lock()
-		c.prCheckedAt = at
-		c.healthMu.Unlock()
+		c.publish(context.Background(), func(h *Health) { h.CheckedAt = at })
 
 		rec := httptest.NewRecorder()
 		Handler(c).ServeHTTP(rec, httptest.NewRequest("GET", APIPrefix+"/health", nil))
@@ -205,10 +280,10 @@ func TestHealthCheckedAtDiscriminatesWithinASecond(t *testing.T) {
 // before.
 func TestStrandedReservationIsReportedButNotDegraded(t *testing.T) {
 	c := &Coordinator{}
-	c.publishReconcile(context.Background(), nil, nil, []string{
+	c.noteReconciled(context.Background(), "full", lio.Report{}, nil, nil, []string{
 		"backstore/fileio/vol_x: reservation held by iqn.1993-08.org.debian:01:a " +
 			"cannot be released by it",
-	}, nil, nil)
+	}, nil)
 
 	h := c.HealthSnapshot()
 	if len(h.PRStranded) != 1 {
@@ -248,7 +323,7 @@ func TestStrandedReservationIsReportedButNotDegraded(t *testing.T) {
 // somebody relied on was not in effect. And the degraded branch built its own
 // body from scratch, dropping the fencing fields entirely -- a failed
 // reconcile establishes nothing new about fencing, which is why
-// publishReconcileFailure deliberately KEEPS the previous warnings, and the
+// noteReconciled KEEPS the previous warnings, and the
 // handler then threw them away.
 func TestHealthReportsFencingSignalsOnEveryPath(t *testing.T) {
 	get := func(c *Coordinator) (int, map[string]any) {
@@ -271,7 +346,7 @@ func TestHealthReportsFencingSignalsOnEveryPath(t *testing.T) {
 		c := &Coordinator{}
 		// Through the production publisher, not by setting fields: a test that
 		// stages state its own way can pass while the real path is broken.
-		c.publishReconcile(context.Background(), nil, []string{"vol0: saved registration did not bind"}, nil, nil, nil)
+		c.noteReconciled(context.Background(), "full", lio.Report{}, nil, []string{"vol0: saved registration did not bind"}, nil, nil)
 		code, body := get(c)
 		if body["status"] == "ok" {
 			t.Error("a reservation that is not in effect was reported as status ok")
@@ -290,13 +365,11 @@ func TestHealthReportsFencingSignalsOnEveryPath(t *testing.T) {
 	t.Run("degraded keeps the fencing fields", func(t *testing.T) {
 		c := &Coordinator{}
 		// Establish the warnings, THEN fail a reconcile. That is the real
-		// sequence: publishReconcileFailure deliberately keeps the previous
+		// sequence: noteReconciled keeps the previous
 		// warnings because a failed reconcile learned nothing new about
 		// fencing.
-		c.publishReconcile(context.Background(), nil,
-			[]string{"vol0: saved registration did not bind"},
-			[]string{"vol1: holder cannot release"}, nil, nil)
-		c.publishReconcileFailure(context.Background(), errors.New("reconcile failed"))
+		c.noteReconciled(context.Background(), "full", lio.Report{}, nil, []string{"vol0: saved registration did not bind"}, []string{"vol1: holder cannot release"}, nil)
+		c.noteReconciled(context.Background(), "full", lio.Report{}, errors.New("reconcile failed"), nil, nil, nil)
 		code, body := get(c)
 		if code != http.StatusServiceUnavailable {
 			t.Errorf("status code %d, want 503", code)
@@ -315,47 +388,4 @@ func TestHealthReportsFencingSignalsOnEveryPath(t *testing.T) {
 			t.Errorf("a healthy appliance reported %v, want ok", body["status"])
 		}
 	})
-}
-
-// TestUndecidedStrandIsNotAWarning: the reported bug was not only a wrong
-// entry in pr_stranded, it was a permanent status of "warning" on every
-// multipathed volume holding a reservation. Being unable to answer a question
-// is not a fault in the storage, so it must not spend the appliance's one
-// attention-getting signal.
-func TestUndecidedStrandIsNotAWarning(t *testing.T) {
-	c := &Coordinator{}
-	c.publishReconcile(context.Background(), nil, nil, nil,
-		[]string{"iqn.x:t: cannot tell whether these reservations are stranded — " +
-			"the kernel reports 8 live sessions but renders only 1"}, nil)
-
-	h := c.HealthSnapshot()
-	if len(h.PRStrandUndecided) != 1 {
-		t.Fatalf("the blind spot must be reported: %+v", h)
-	}
-	if len(h.PRStranded) != 0 {
-		t.Errorf("it must not be reported as a strand: %v", h.PRStranded)
-	}
-
-	srv := httptest.NewServer(Handler(c))
-	defer srv.Close()
-	resp, err := http.Get(srv.URL + APIPrefix + "/health")
-	if err != nil {
-		t.Fatal(err)
-	}
-	defer resp.Body.Close()
-	var body map[string]any
-	if err := json.NewDecoder(resp.Body).Decode(&body); err != nil {
-		t.Fatal(err)
-	}
-	if resp.StatusCode != http.StatusOK {
-		t.Errorf("status = %d, want 200: not being able to answer is not degraded",
-			resp.StatusCode)
-	}
-	if got := body["status"]; got != "ok" {
-		t.Errorf("status = %v, want ok -- this is what made every multipathed "+
-			"appliance sit permanently at warning", got)
-	}
-	if _, ok := body["pr_strand_undecided"]; !ok {
-		t.Error("the field must still be served, or the detector goes blind in silence")
-	}
 }
