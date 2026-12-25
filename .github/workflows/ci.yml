@@ -18,6 +18,13 @@ on:
 permissions:
   contents: read
 
+# Naming bash adds pipefail to the default options. Even so, a check must run
+# the command it inspects on its own first: a failure inside a condition, a
+# `for` list or a filter that may match nothing would read as "nothing found".
+defaults:
+  run:
+    shell: bash
+
 concurrency:
   group: ci-${{ github.ref }}
   cancel-in-progress: true
@@ -106,10 +113,12 @@ jobs:
           # the graph, so an empty graph is the wrong thing to assert -- it
           # would fail here and teach everyone to ignore this job. Drop those
           # and require that nothing else remains.
-          graph="$(go mod graph | tr ' ' '\n' | grep -v '^go@' | grep -v '^toolchain@' | grep -v '^github.com/cwedgwood/glitr$' | sort -u)"
-          if [ -n "$graph" ]; then
+          graph="$(go mod graph)"
+          others="$(tr ' ' '\n' <<< "$graph" \
+            | awk '!/^((go|toolchain)@.*|github.com\/cwedgwood\/glitr)?$/' | sort -u)"
+          if [ -n "$others" ]; then
             echo "this module has acquired dependencies:" >&2
-            echo "$graph" >&2
+            echo "$others" >&2
             exit 1
           fi
 
@@ -125,27 +134,50 @@ jobs:
       - uses: actions/setup-go@d8cbb8045d7f43706b9177cceb36c1f91a6644d5 # v7.1.0
         with:
           go-version: stable
-      - name: scsi, hostlock and setup depend on nothing in this module
+      - name: scsi, hostlock and applianceclient depend on nothing in this module
         run: |
-          for pkg in ./scsi ./hostlock ./setup; do
-            internal="$(go list -deps "$pkg" | grep '^github.com/cwedgwood/glitr' | grep -v "^github.com/cwedgwood/glitr$" || true)"
+          for pkg in ./scsi ./hostlock ./applianceclient; do
+            deps="$(go list -deps "$pkg")"
             # The package always lists itself; anything else is an edge.
-            internal="$(printf '%s\n' "$internal" | grep -v "^github.com/cwedgwood/glitr${pkg#.}$" || true)"
+            internal="$(awk -v self="github.com/cwedgwood/glitr${pkg#.}" \
+              '/^github.com\/cwedgwood\/glitr/ && $0 != self' <<< "$deps")"
             if [ -n "$internal" ]; then
               echo "$pkg has grown an internal dependency:" >&2
               printf '%s\n' "$internal" >&2
               exit 1
             fi
           done
+      - name: setup depends only on lio
+        run: |
+          deps="$(go list -deps ./setup)"
+          extra="$(awk '/^github.com\/cwedgwood\/glitr/ && !/\/glitr\/(setup|lio(\/configfs(\/internal\/plain)?)?)$/' <<< "$deps")"
+          if [ -n "$extra" ]; then
+            echo "setup reaches beyond lio:" >&2
+            printf '%s\n' "$extra" >&2
+            exit 1
+          fi
       - name: lio depends only on lio/configfs
         run: |
-          extra="$(go list -deps ./lio \
-            | grep '^github.com/cwedgwood/glitr' \
-            | grep -vx 'github.com/cwedgwood/glitr/lio' \
-            | grep -vx 'github.com/cwedgwood/glitr/lio/configfs' || true)"
+          deps="$(go list -deps ./lio)"
+          extra="$(awk '/^github.com\/cwedgwood\/glitr/ && !/\/glitr\/lio(\/configfs(\/internal\/plain)?)?$/' <<< "$deps")"
           if [ -n "$extra" ]; then
             echo "lio reaches beyond lio/configfs:" >&2
             printf '%s\n' "$extra" >&2
+            exit 1
+          fi
+      - name: only tests import configfstest
+        run: |
+          # Importing it replaces the configfs operations for the whole program.
+          # .Imports leaves out what only test files import.
+          imports="$(go list -f '{{.ImportPath}}: {{join .Imports " "}}' ./...)"
+          if grep -E ': .*/configfstest( |$)' <<< "$imports"; then
+            echo "configfstest is for tests only" >&2
+            exit 1
+          fi
+          # The live tests run on the real tree, which the model must not touch.
+          deps="$(go list -deps -test ./lio/livetest)"
+          if grep -E '/configfstest( |$)' <<< "$deps"; then
+            echo "the live tests load configfstest" >&2
             exit 1
           fi
       - name: the appliance does not import the initiator-side packages
@@ -153,7 +185,8 @@ jobs:
           # scsi issues SCSI commands to a device an INITIATOR has attached. The
           # appliance is the target: if it ever needs scsi, something has been
           # designed inside out.
-          if go list -deps ./appliance ./cmd/applianced | grep -qx 'github.com/cwedgwood/glitr/scsi'; then
+          deps="$(go list -deps ./appliance ./cmd/applianced)"
+          if grep -qx 'github.com/cwedgwood/glitr/scsi' <<< "$deps"; then
             echo "the appliance imports scsi" >&2
             exit 1
           fi
@@ -179,10 +212,13 @@ jobs:
           fi
       - name: no reciprocal-licence text survives anywhere
         run: |
-          if git grep -nIE 'GNU (Lesser )?General Public License|COPYING\.LESSER|LGPL|GPLv[23]' \
-               -- . ':!.github/workflows/ci.yml' > /tmp/hits; then
-            echo "reciprocal-licence text found:" >&2
-            cat /tmp/hits >&2
+          # git grep exits 1 for no match and higher when it could not search.
+          rc=0
+          hits="$(git grep -nIE 'GNU (Lesser )?General Public License|COPYING\.LESSER|LGPL|GPLv[23]' \
+            -- . ':!.github/workflows/ci.yml')" || rc=$?
+          if [ "$rc" -ne 1 ]; then
+            echo "reciprocal-licence text found, or git grep failed (exit $rc):" >&2
+            printf '%s\n' "$hits" >&2
             exit 1
           fi
 
@@ -303,7 +339,8 @@ jobs:
           go-version: stable
       - name: go doc renders for every package
         run: |
-          for pkg in $(go list ./...); do
+          pkgs="$(go list ./...)"
+          for pkg in $pkgs; do
             go doc "$pkg" > /dev/null
             go doc -all "$pkg" > /dev/null
           done

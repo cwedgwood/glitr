@@ -42,9 +42,12 @@ rep, err := m.Sync(lio.Config{
 })
 ```
 
-`Sync` is idempotent, reports what it changed, and is safe to call against a
-tree it did not create. `Discover` reads the live tree back into the same
-shape, so save and restore is a round trip rather than a translation.
+`Sync` is idempotent and reports what it changed. It makes the whole tree match
+the value, so it **removes every LIO object the value does not list**, whoever
+created it; `Apply` only creates and updates. `Discover` reads the live tree
+back into the same shape, so a saved configuration can be applied again without
+translation. It holds configuration only: not the data, and not the
+reservations.
 
 That shape is the point. A configuration is a value you can build, compare,
 serialise, diff and hand to a reconciler, so the program holding it decides
@@ -62,15 +65,22 @@ fence a node off a volume and *know* it is fenced.
 The rule throughout is that the system may over-fence but must never
 under-fence: wherever those two conflict, availability loses.
 
-It is why `applianced` refuses to start when the reservation state it saved
-cannot be read or is damaged, rather than serving volumes a previously-fenced
-initiator could write to. Where a saved reservation is readable but does not
-take effect — an initiator whose ACL is gone, say — it does start, because
-refusing would take down every other volume on the target, and reports the
-condition on `/health` as `pr_unbound` with a top-level status of `warning`.
+It is why, after a reboot, `applianced` refuses to start when the reservation
+state it saved cannot be read or is damaged, rather than serving volumes a
+previously-fenced initiator could write to. If only the daemon restarted, the
+kernel still has the exports and their reservations, so it starts and reports
+the damaged state as `pr_unbound`, described next. Repair it before the next
+reboot. Where a saved reservation is readable but is not in force once the volume
+is brought up, that volume alone is held offline, because refusing to start would
+take down every other volume on the target. `/health` names it in `pr_held`, with
+a top-level status of `warning`. A volume that is already being served stays
+online when its reservation is found not to be in effect, which `/health` reports
+as `pr_unbound`. The same field reports the reverse, a reservation in effect that
+was not saved, and a check that could not tell.
 That distinction is worth knowing before you rely on it: **the daemon starting
 is not by itself a statement that every saved fence is in effect.** `/health`
-is.
+reports the mismatches the last check found. That check is periodic, so read
+`pr_checked_at` with it; it is not proof about this moment.
 
 It is also why verdicts in that area are SCSI status bytes and errnos rather
 than the text some tool printed — `0x18` means the same thing in every locale,
@@ -89,7 +99,8 @@ Each is usable without the ones after it.
 | package | what it is |
 |---|---|
 | `lio/configfs` | the filesystem primitives — typed reads and writes, with `Rmdir` and `Unlink` kept distinct because destroying a kernel object and unmapping a link are different operations that `os.Remove` conflates |
-| `lio` | the LIO object model and a stateless declarative engine: `Sync`, `Discover`, `Diff`/`ApplyDelta`, plus SCSI-3 PR state, APTPL persistence and drift reporting |
+| `lio/configfs/configfstest` | makes `lio/configfs` work on a plain directory, for tests |
+| `lio` | the LIO object model and a stateless declarative engine: `Sync`, `Discover`, `Diff`/`ApplyDelta`, plus SCSI-3 reservations restored after a reboot, and drift reporting |
 | `scsi` | `SG_IO` and PERSISTENT RESERVE IN/OUT — reservations as structured data rather than parsed `sg_persist` output |
 | `hostlock` | the host-wide single-writer interlock, because configfs has no serialisation of its own |
 | `saveconfig` | the discovered configuration as JSON, so it survives a reboot |
@@ -130,10 +141,21 @@ live suites, and CI to run them, are intended to follow.
 
 Also worth knowing before you deploy it:
 
+- `applianced` is a proof of concept to build on, not a finished product. It is one
+  target on one host, with no failover or replication of its own, and is meant to
+  sit under something that provides them. When it can't show that a volume's
+  reservation is in force after a restart, it keeps that volume offline for a
+  person to look at.
 - The REST API is **unauthenticated**. Bind it to a trusted interface. That is
   a deliberate non-goal rather than an oversight — the appliance is a
   demonstration, and authentication is policy that belongs to whatever fronts
   it. It is not expected to hold forever.
+- **A reservation is not guaranteed to survive a crash or power loss.** LIO
+  rewrites its saved copy in place without flushing it, and can answer GOOD when
+  that write failed. The appliance makes those writes synchronous where the
+  filesystem can. After an unclean restart, verify fencing before relying on it.
+  The [known gaps](INSTALLATION.md#known-gaps-in-reservations) are listed with
+  what to do about each.
 - Parsers are fuzzed because their input comes from the kernel, and the
   kernel's *prose* is not a stable interface even though its ABI is. They are
   built to degrade to "I cannot tell" rather than to guess.
