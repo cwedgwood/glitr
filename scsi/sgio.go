@@ -126,17 +126,19 @@ func (r Result) OK() bool {
 	return r.Status == StatusGood && r.HostStatus == 0 && r.DriverStatus&0x0f == 0
 }
 
-// Conflict reports whether the device refused because another initiator holds
-// a conflicting reservation -- that is, this initiator is fenced.
+// Conflict reports whether the device answered RESERVATION CONFLICT: a
+// comparison against 0x18, not a search for a word in a sentence that varies by
+// tool, version and locale.
 //
-// This is the whole point of the package: a comparison against 0x18, not a
-// search for a word in a sentence that varies by tool, version and locale.
+// It means "fenced" only for a command the reservation would exclude, such as a
+// write. PERSISTENT RESERVE OUT also answers it for a wrong or missing key,
+// with no reservation in place and this initiator still able to write.
 func (r Result) Conflict() bool {
 	// The transport verdicts must be clean too. OK() already argues why all
 	// three bytes matter; a reservation conflict reported ALONGSIDE a host or
 	// driver failure is a status byte that may not have come from the device,
-	// and reading it as "this initiator is fenced" would claim a fencing
-	// verdict from a command that did not complete. Requiring them clean makes
+	// and reading it as a refusal would claim a verdict from a command that
+	// did not complete. Requiring them clean makes
 	// an uncertain conflict report false here -- the caller then sees neither
 	// OK() nor Conflict(), which is the honest "I cannot tell".
 	return r.Status == StatusReservationConflict && r.HostStatus == 0 && r.DriverStatus&0x0f == 0
@@ -167,10 +169,15 @@ type Device struct {
 	// owned reports whether Close should close f. False for a Device built
 	// from a caller's file, whose lifetime belongs to the caller.
 	owned bool
+	// answer, when set, stands in for the ioctl in tests.
+	answer func(cdb []byte, dataOut []byte) (Result, error)
 }
 
-// Open opens a block device for SG_IO. O_RDWR is required: the kernel refuses
-// PERSISTENT RESERVE OUT on a read-only handle.
+// Open opens a block device for SG_IO, read-write.
+//
+// Opening is not enough to use it: on a block device the kernel allows the
+// PERSISTENT RESERVE commands only to a process with CAP_SYS_RAWIO, and
+// refuses them with EPERM otherwise.
 func Open(path string) (*Device, error) {
 	f, err := os.OpenFile(path, os.O_RDWR, 0)
 	if err != nil {
@@ -214,11 +221,17 @@ func (d *Device) timeoutMS() uint32 {
 //
 // A non-GOOD status is NOT an error. The device answered, and what it said is
 // exactly what the caller is asking about -- a RESERVATION CONFLICT is a
-// successful measurement of a fenced initiator. Errors are reserved for the
-// ioctl itself failing, which means the command never reached the device.
+// complete answer. Errors are reserved for the ioctl itself failing.
+//
+// After an ioctl error the outcome is UNKNOWN: the kernel can fail the ioctl
+// after the device has carried the command out. Read the keys and the
+// reservation back before repeating one that changes them.
 func (d *Device) send(cdb []byte, dataIn int, dataOut []byte) (Result, error) {
 	if dataIn > 0 && len(dataOut) > 0 {
 		return Result{}, fmt.Errorf("scsi: a command cannot transfer in both directions")
+	}
+	if d.answer != nil {
+		return d.answer(cdb, dataOut)
 	}
 	sense := make([]byte, 32)
 	h := sgIOHdr{
