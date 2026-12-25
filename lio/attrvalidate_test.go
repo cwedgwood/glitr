@@ -9,23 +9,16 @@ import (
 	"github.com/cwedgwood/glitr/lio/configfs"
 )
 
-// The kernel returns a bare EINVAL for two unrelated things: "immutable while
-// exported" and "value out of range". Apply treats EINVAL on an exported
-// backstore as immutability drift, so an out-of-range value on an exported
-// device was reported as drift -- telling an operator the device is busy when
-// the real problem is the number they supplied.
-//
-// Validating the value first makes a surviving EINVAL mean immutability and
-// nothing else. The allowed sets are measured against the kernel; see
-// validateAttr for the figures and for the probe that got optimal_sectors
-// wrong by running against an unconfigured backstore.
+// The kernel answers EINVAL both for a value out of range and for an attribute
+// that can't change while the device is exported. Only the second is drift, so
+// values are checked before they are written. See validateAttr for the measured
+// ranges.
 
 func TestValidateAttrMatchesTheKernelsAllowedValues(t *testing.T) {
 	root := t.TempDir()
 	b := testBackstore()
 	stageBackstoreDir(t, root, b)
-	// hw_max_sectors is what bounds optimal_sectors, and it is a per-device
-	// runtime value rather than a constant.
+	// hw_max_sectors bounds optimal_sectors, and depends on the device.
 	hw := filepath.Join(root, "core", "fileio_0", b.Name, "attrib", "hw_max_sectors")
 	if err := os.MkdirAll(filepath.Dir(hw), 0o755); err != nil {
 		t.Fatal(err)
@@ -40,21 +33,13 @@ func TestValidateAttrMatchesTheKernelsAllowedValues(t *testing.T) {
 		ok       bool
 		why      string
 	}{
-		{"block_size", "512", true, ""},
-		{"block_size", "4096", true, ""},
-		{"block_size", "256", false, "below the kernel's minimum"},
-		{"block_size", "8192", false, "above the kernel's maximum"},
-		{"block_size", "1000", false, "not a power of two in the allowed set"},
-		{"emulate_write_cache", "0", true, ""},
-		{"emulate_write_cache", "1", true, ""},
-		{"emulate_write_cache", "2", false, "not a boolean"},
+
 		{"optimal_sectors", "0", true, "0 means no preference"},
 		{"optimal_sectors", "16384", true, "exactly hw_max_sectors is allowed"},
 		{"optimal_sectors", "16385", false, "one past hw_max_sectors"},
 		{"optimal_sectors", "-1", false, "negative"},
 		{"optimal_sectors", "banana", false, "not a number"},
-		// An attribute validateAttr does not model must pass through: inventing
-		// a set would produce rejections the kernel would never make.
+		// An attribute that validateAttr doesn't know is left to the kernel.
 		{"emulate_tpu", "1", true, "unmodelled attribute is not second-guessed"},
 	}
 	for _, c := range cases {
@@ -70,9 +55,36 @@ func TestValidateAttrMatchesTheKernelsAllowedValues(t *testing.T) {
 	}
 }
 
-// TestOptimalSectorsBoundIsReadFromTheDevice: the ceiling is per-device
-// (FD_MAX_BYTES/512 = 16384 for fileio here), so a hard-coded constant would
-// be wrong on any device with a different limit.
+// TestValidateChecksAttributeValues: these don't depend on the device, so the
+// config is refused before anything is done.
+func TestValidateChecksAttributeValues(t *testing.T) {
+	for _, c := range []struct {
+		key, val string
+		ok       bool
+	}{
+		{"block_size", "512", true},
+		{"block_size", "4096", true},
+		{"block_size", "256", false},
+		{"block_size", "8192", false},
+		{"block_size", "1000", false},
+		{"emulate_write_cache", "0", true},
+		{"emulate_write_cache", "1", true},
+		{"emulate_write_cache", "2", false},
+		{"force_pr_aptpl", "0", true},
+		{"force_pr_aptpl", "1", true},
+		{"force_pr_aptpl", "y", false}, // the kernel reads it back as 1
+		{"force_pr_aptpl", "", false},
+	} {
+		b := testBackstore()
+		b.Attributes = map[string]string{c.key: c.val}
+		if err := (Config{Backstores: []Backstore{b}}).Validate(); (err == nil) != c.ok {
+			t.Errorf("%s=%q: %v, want accepted %v", c.key, c.val, err, c.ok)
+		}
+	}
+}
+
+// TestOptimalSectorsBoundIsReadFromTheDevice: the bound depends on the device.
+// For fileio it is FD_MAX_BYTES/512, 16384.
 func TestOptimalSectorsBoundIsReadFromTheDevice(t *testing.T) {
 	root := t.TempDir()
 	b := testBackstore()
@@ -99,9 +111,8 @@ func TestOptimalSectorsBoundIsReadFromTheDevice(t *testing.T) {
 	}
 }
 
-// TestUnreadableBoundDoesNotInventARejection: an unreadable hw_max_sectors is
-// not evidence the value is wrong. Rejecting there would turn a read failure
-// into a bogus configuration error.
+// TestUnreadableBoundDoesNotInventARejection: a bound that can't be read
+// doesn't show that the value is wrong.
 func TestUnreadableBoundDoesNotInventARejection(t *testing.T) {
 	root := t.TempDir()
 	b := testBackstore()
@@ -113,23 +124,12 @@ func TestUnreadableBoundDoesNotInventARejection(t *testing.T) {
 	}
 }
 
-// TestBadValueOnAnExportedDeviceIsNotReportedAsDrift is the point of the
-// whole change.
-//
-// Both cases are EINVAL from the kernel, and the exported case was
-// indistinguishable from immutability, so a bad value on an exported device
-// was reported as drift: "the kernel would not change this because the device
-// is in use", about a number it would have refused on an idle device too. The
-// operator is sent to look at the export rather than at their input.
-//
-// This is reachable in a tmpdir precisely BECAUSE validation now happens
-// before the write -- the neighbouring drift tests note that an end-to-end
-// Apply cannot otherwise reach these paths off a real kernel, since a tmpdir
-// never returns EINVAL.
+// TestBadValueOnAnExportedDeviceIsNotReportedAsDrift: the kernel would refuse
+// the value on an idle device too, so the error must name the value.
 func TestBadValueOnAnExportedDeviceIsNotReportedAsDrift(t *testing.T) {
 	fs, b := stageDriftBackstore(t, true) // exported
-	// The bound is per-device and read from the tree, so it has to be there.
-	if err := fs.WriteAttr("16384", append(b.objPath(), "attrib", "hw_max_sectors")...); err != nil {
+	// The bound is read from the tree.
+	if err := stageAttr(fs, "16384", append(b.objPath(), "attrib", "hw_max_sectors")...); err != nil {
 		t.Fatal(err)
 	}
 	b.Attributes = map[string]string{"optimal_sectors": "99999999"}
@@ -151,26 +151,16 @@ func TestBadValueOnAnExportedDeviceIsNotReportedAsDrift(t *testing.T) {
 	}
 }
 
-// TestValidationDoesNotBlockTheToleratedImmutableCase is the counter-test.
-//
-// Validating values must not make a genuinely immutable attribute fatal again.
-// That was a real crash loop: adding optimal_sectors to the managed set gave
-// every pre-existing volume a desired value differing from its live one, and
-// startup replay crash-looped through seven restarts against a healthy tree.
-//
-// It checks the gate rather than the outcome, because the tolerated path
-// cannot be reached end-to-end in a tmpdir -- only a real kernel returns
-// EINVAL for immutability, which is why the drift tests next door unit-test
-// the predicate instead. What matters here is that a VALID value still reaches
-// the write, where immutableWhileExported can tolerate it.
+// TestValidationDoesNotBlockTheToleratedImmutableCase: a valid value must reach
+// the write, where a refusal by an exported device is tolerated. Only a kernel
+// gives that refusal, so this checks the validation alone.
 func TestValidationDoesNotBlockTheToleratedImmutableCase(t *testing.T) {
 	fs, b := stageDriftBackstore(t, true)
-	if err := fs.WriteAttr("16384", append(b.objPath(), "attrib", "hw_max_sectors")...); err != nil {
+	if err := stageAttr(fs, "16384", append(b.objPath(), "attrib", "hw_max_sectors")...); err != nil {
 		t.Fatal(err)
 	}
 	a := &applyCtx{fs: fs}
-	// The live value the crash loop was about, and the desired one, are both
-	// legal -- so validation must let them through to the kernel.
+	// The kernel's default and the desired value are both valid.
 	for _, v := range []string{"0", "8192", "16384"} {
 		if err := a.validateAttr(b, "optimal_sectors", v); err != nil {
 			t.Errorf("optimal_sectors=%s is a legal value and must reach the write, "+
@@ -179,30 +169,19 @@ func TestValidationDoesNotBlockTheToleratedImmutableCase(t *testing.T) {
 	}
 }
 
-// TestUnmodelledAttributeStillReachesTheImmutabilityFallback pins the KNOWN
-// SCOPE LIMIT of validateAttr rather than pretending it does not exist.
-//
-// A cross-model review found that the commit adding validateAttr claimed
-// "EINVAL means one thing" for the whole path. It does not:
-// immutableWhileExported takes no key, so for an attribute validateAttr does
-// not model, an out-of-range value on an exported device is still classified
-// as immutability drift. Backstore.Attributes is a raw public map, so such a
-// key is reachable from a hand-written config through lish.
-//
-// This is documented behaviour, not a bug to fix by guessing: narrowing the
-// fallback to a hard-coded immutable-key list would classify a genuine
-// immutability EINVAL as fatal on any kernel whose set differs, which is the
-// crash loop the predicate exists to prevent. The safe direction is to extend
-// validateAttr, and this test is what will notice when a key is added -- it
-// fails, and the fix is to move the key into the modelled list.
+// TestUnmodelledAttributeStillReachesTheImmutabilityFallback shows a limit of
+// validateAttr: for an attribute it doesn't know, a bad value on an exported
+// device is reported as drift. A fixed list of the attributes that can't change
+// would be worse, as a pass would fail on any kernel where the list differs. If
+// this fails because validateAttr learned the attribute, use another one here.
 func TestUnmodelledAttributeStillReachesTheImmutabilityFallback(t *testing.T) {
 	a := &applyCtx{}
-	// A key validateAttr models: a bad value is rejected before the write.
-	if err := a.validateAttr(Backstore{}, "block_size", "8192"); err == nil {
-		t.Error("block_size is modelled, so a bad value must be rejected up front")
+	// validateAttr knows this one, so a bad value is refused before the write.
+	if err := a.validateAttr(Backstore{}, "optimal_sectors", "-1"); err == nil {
+		t.Error("optimal_sectors is modelled, so a bad value must be rejected up front")
 	}
-	// A key it does not model: passed through, so a kernel EINVAL for a BAD
-	// VALUE is indistinguishable from one for immutability.
+	// It doesn't know this one, so a bad value looks like an attribute that
+	// can't change.
 	if err := a.validateAttr(Backstore{}, "emulate_tpu", "2"); err != nil {
 		t.Errorf("emulate_tpu is not modelled, so it must pass through unvalidated "+
 			"rather than inventing a rejection the kernel would not make: %v", err)

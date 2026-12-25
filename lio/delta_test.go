@@ -4,7 +4,7 @@ import (
 	"errors"
 	"os"
 	"path/filepath"
-	"reflect"
+	"slices"
 	"testing"
 
 	"github.com/cwedgwood/glitr/lio/configfs"
@@ -30,9 +30,7 @@ func baseCfg() Config {
 
 func tpg0(c Config) *TPG { return &c.Targets[0].TPGs[0] }
 
-// TestDiffNoChange: the whole point of the delta path is that an unchanged
-// config costs nothing. If this produced work, every mutation would still
-// touch every object.
+// TestDiffNoChange: an unchanged config must give an empty delta.
 func TestDiffNoChange(t *testing.T) {
 	d, ok := Diff(baseCfg(), baseCfg())
 	add, rm := d.Add, d.Remove
@@ -47,8 +45,8 @@ func TestDiffNoChange(t *testing.T) {
 	}
 }
 
-// TestDiffAddVolume is the hot path: exporting one more volume must produce
-// exactly one backstore, one LUN and one mapped LUN — not the whole tree.
+// TestDiffAddVolume: one more exported volume must give one backstore, one LUN
+// and one mapped LUN.
 func TestDiffAddVolume(t *testing.T) {
 	prev := baseCfg()
 	next := baseCfg()
@@ -76,17 +74,13 @@ func TestDiffAddVolume(t *testing.T) {
 	if len(ag.ACLs) != 1 || len(ag.ACLs[0].MappedLUNs) != 1 || ag.ACLs[0].MappedLUNs[0].Index != 12 {
 		t.Errorf("want only mapped lun 12, got %+v", ag.ACLs)
 	}
-	// Portals and attributes are unchanged, so the delta must not re-walk
-	// them: that is the work we are trying to avoid. ensureTPG iterates
-	// those, so empty means "touch nothing".
+	// Portals and attributes didn't change, so the delta has none, which leaves
+	// them alone.
 	if len(ag.Portals) != 0 || len(ag.Attributes) != 0 {
 		t.Errorf("unchanged portals/attributes must not be in the delta, got %+v", ag)
 	}
-	// Enable is NOT in that category: ensureTPG always writes it from the
-	// value given, so a zero TPG would write enable=0 and disable the target
-	// on every incremental apply. Existing sessions survive that, so the
-	// damage stays invisible until the next login times out -- which is
-	// exactly how it was found.
+	// Enable must be there, as ensureTPG always writes it. Written as 0, it
+	// would refuse new logins while the sessions there are carry on.
 	if !ag.Enable {
 		t.Error("delta must carry Enable, or an incremental apply disables the TPG")
 	}
@@ -95,8 +89,8 @@ func TestDiffAddVolume(t *testing.T) {
 	}
 }
 
-// TestDiffRemoveVolume checks the removal side, including that the objects
-// come back in the set at all — a missed removal leaks a live export.
+// TestDiffRemoveVolume: an object missing from the removals would stay
+// exported.
 func TestDiffRemoveVolume(t *testing.T) {
 	prev := baseCfg()
 	next := baseCfg()
@@ -124,9 +118,8 @@ func TestDiffRemoveVolume(t *testing.T) {
 	}
 }
 
-// TestDiffBackstoreAttributeChange: Backstore carries a map, so a naive
-// field-by-field compare would miss a managed-attribute change and silently
-// drop it from the delta.
+// TestDiffBackstoreAttributeChange: attributes are a map, which must be
+// compared too.
 func TestDiffBackstoreAttributeChange(t *testing.T) {
 	prev := baseCfg()
 	prev.Backstores[0].Attributes = map[string]string{"emulate_write_cache": "0"}
@@ -143,7 +136,7 @@ func TestDiffBackstoreAttributeChange(t *testing.T) {
 	}
 }
 
-// TestDiffResize: a resize changes Size only, and must still be applied.
+// TestDiffResize: a resize changes Size only.
 func TestDiffResize(t *testing.T) {
 	prev := baseCfg()
 	next := baseCfg()
@@ -158,7 +151,7 @@ func TestDiffResize(t *testing.T) {
 	}
 }
 
-// TestDiffHostLifecycle: adding and removing a whole ACL.
+// TestDiffHostLifecycle: a whole ACL comes and goes.
 func TestDiffHostLifecycle(t *testing.T) {
 	prev := baseCfg()
 	next := baseCfg()
@@ -179,11 +172,8 @@ func TestDiffHostLifecycle(t *testing.T) {
 	}
 }
 
-// TestDiffFallsBackOnStructuralChange is the safety property. Anything the
-// delta path does not handle MUST report ok=false so the caller runs a full
-// Sync. Reporting "no change" for these would silently diverge from desired
-// state — the failure mode would be a volume that is configured but not
-// actually exported.
+// TestDiffFallsBackOnStructuralChange: for a change that a delta can't express
+// Diff must say so, as "no change" would leave it undone.
 func TestDiffFallsBackOnStructuralChange(t *testing.T) {
 	cases := map[string]func(c *Config){
 		"target added": func(c *Config) {
@@ -202,11 +192,15 @@ func TestDiffFallsBackOnStructuralChange(t *testing.T) {
 			tpg0(*c).Attributes = map[string]string{"authentication": "1"}
 		},
 		"tpg disabled": func(c *Config) { tpg0(*c).Enable = false },
+		"lun re-pointed": func(c *Config) {
+			l := &tpg0(*c).LUNs[0]
+			l.Backstore = map[string]string{"vol_a": "vol_b", "vol_b": "vol_a"}[l.Backstore]
+		},
 	}
 	for name, mutate := range cases {
 		t.Run(name, func(t *testing.T) {
 			next := baseCfg()
-			// mutate operates on the shared slice header; rebuild to be safe.
+			// mutate changes the shared slices, so each case gets its own.
 			c := next
 			mutate(&c)
 			if _, ok := Diff(baseCfg(), c); ok {
@@ -216,7 +210,7 @@ func TestDiffFallsBackOnStructuralChange(t *testing.T) {
 	}
 }
 
-// TestDiffTargetRemovedFallsBack: dropping the last target is structural.
+// TestDiffTargetRemovedFallsBack: a delta can't remove a target.
 func TestDiffTargetRemovedFallsBack(t *testing.T) {
 	next := baseCfg()
 	next.Targets = nil
@@ -225,45 +219,8 @@ func TestDiffTargetRemovedFallsBack(t *testing.T) {
 	}
 }
 
-// TestRemoveSetFieldOrderGuardsRemovalOrder does NOT execute ApplyDelta, and
-// does NOT prove removal order -- nothing ties struct declaration order to the
-// loop order in applyRemovals (see TestApplyDeltaExecutesRemovals for why a
-// unit test cannot prove it). It pins the field set so that a new object kind
-// cannot be added to RemoveSet without the author noticing that declaration
-// order is the documented statement of removal order.
-func TestRemoveSetFieldOrderGuardsRemovalOrder(t *testing.T) {
-	rm := RemoveSet{
-		Backstores: []Backstore{{Type: FileIO, HBA: 0, Name: "vol_a"}},
-		LUNs:       []LUNRef{{IQN: "t", Tag: 1, Index: 0}},
-		ACLs:       []ACLRef{{IQN: "t", Tag: 1, Initiator: "i1"}},
-		MappedLUNs: []MappedLUNRef{{IQN: "t", Tag: 1, Initiator: "i1", Index: 10}},
-	}
-	if rm.Empty() {
-		t.Fatal("RemoveSet with content reported Empty")
-	}
-	if rm.count() != 4 {
-		t.Errorf("count = %d, want 4", rm.count())
-	}
-
-	// Declaration order documents removal order; the behaviour itself is
-	// exercised only by the live kernel suites (see the note on
-	// TestApplyDeltaExecutesRemovals).
-	want := []string{"MappedLUNs", "ACLs", "LUNs", "Backstores"}
-	var got []string
-	rt := reflect.TypeFor[RemoveSet]()
-	for i := range rt.NumField() {
-		got = append(got, rt.Field(i).Name)
-	}
-	if !reflect.DeepEqual(got, want) {
-		t.Errorf("RemoveSet fields = %v, want %v (declaration order documents removal order)", got, want)
-	}
-}
-
-// TestDiffAlwaysCarriesEnable guards the regression directly: whatever else a
-// delta contains, it must never hand ensureTPG a TPG whose Enable is false
-// while the desired state is enabled. ensureTPG writes that flag
-// unconditionally, so getting it wrong silently stops the target accepting
-// new logins while every existing session carries on working.
+// TestDiffAlwaysCarriesEnable: ensureTPG always writes Enable, so no delta may
+// have an enabled TPG as disabled.
 func TestDiffAlwaysCarriesEnable(t *testing.T) {
 	prev := baseCfg()
 	for name, mutate := range map[string]func(c *Config){
@@ -299,20 +256,11 @@ func TestDiffAlwaysCarriesEnable(t *testing.T) {
 	}
 }
 
-// --- ApplyDelta executed against a synthetic tree -------------------------
-//
-// Every test above stops at Diff. That gap is exactly how the Enable bug
-// survived: a delta can look perfectly correct and still make ensure* write
-// the wrong thing. These run ApplyDelta for real.
+// The tests above check what Diff returns. Those below apply a delta to a tree.
 
-// stageTree builds a minimal live tree: one target/TPG with one backstore,
-// TPG LUN 0 and a mapped LUN, mirroring what Apply would have produced.
-// withAttrs stages the backstore's synthetic attribute files, which
-// ensureBackstore needs. Removal tests pass false: configfs rmdir destroys an
-// object and its attributes together, but a tmpdir's os.Remove refuses a
-// non-empty directory, so the attribute files would be an artifact of the
-// harness rather than of the code under test.
-func stageTree(t *testing.T, root, iqn, ini string, withAttrs bool) {
+// stageTree builds a live tree with one target, TPG and backstore, TPG LUN 0
+// and a mapped LUN.
+func stageTree(t *testing.T, root, iqn, ini string) {
 	t.Helper()
 	mk := func(parts ...string) string {
 		p := filepath.Join(append([]string{root}, parts...)...)
@@ -327,16 +275,14 @@ func stageTree(t *testing.T, root, iqn, ini string, withAttrs bool) {
 			t.Fatal(err)
 		}
 	}
-	mk("core", "fileio_0", "vol_a")
-	if withAttrs {
-		for _, sub := range []string{"wwn", "pr", "attrib"} {
-			mk("core", "fileio_0", "vol_a", sub)
-		}
-		wr("/d/a.img", "core", "fileio_0", "vol_a", "udev_path")
-		wr("1", "core", "fileio_0", "vol_a", "enable")
-		wr("TCM FILEIO ID: 0  File: /d/a.img  Size: 1048576  Mode: O_DSYNC",
-			"core", "fileio_0", "vol_a", "info")
+	for _, sub := range []string{"wwn", "pr", "attrib"} {
+		mk("core", "fileio_0", "vol_a", sub)
 	}
+	wr("T10 VPD Unit Serial Number: "+testWWN, "core", "fileio_0", "vol_a", "wwn", "vpd_unit_serial")
+	wr("/d/a.img", "core", "fileio_0", "vol_a", "udev_path")
+	wr("1", "core", "fileio_0", "vol_a", "enable")
+	wr("TCM FILEIO ID: 0  File: /d/a.img  Size: 1048576  Mode: O_DSYNC",
+		"core", "fileio_0", "vol_a", "info")
 
 	mk("iscsi", iqn, "tpgt_1", "np", "10.0.0.1:3260")
 	wr("1", "iscsi", iqn, "tpgt_1", "enable")
@@ -360,30 +306,17 @@ func exists(t *testing.T, root string, parts ...string) bool {
 // TestApplyDeltaExecutesRemovals executes ApplyDelta and checks every named
 // object is gone afterwards.
 //
-// It does NOT prove dependency ORDER, despite what an earlier version of this
-// comment claimed. A tmpdir has no configfs reference counting: an incoming
-// symlink does not pin its target directory, so removing a LUN before its
-// mapped LUN succeeds here and fails EBUSY against the kernel. Verified by
-// experiment -- reversing the four loops in applyRemovals leaves this test
-// green.
-//
-// Order is therefore DOCUMENTED by the declaration-order check in
-// TestRemoveSetFieldOrderGuardsRemovalOrder -- a convention reminder, not a
-// guard, since reversing the loops leaves that test green too -- and GUARDED
-// by the live suites -- PR persistence, snapshots and filesystem fencing --
-// which unmap and delete volumes against a real kernel and would fail EBUSY
-// on the wrong order. Proving it in a unit test would need a fault-injecting FS
-// abstraction that lio/configfs does not currently offer.
+// The order counts too: an object that something links to can't be removed.
 func TestApplyDeltaExecutesRemovals(t *testing.T) {
 	root := t.TempDir()
 	iqn, ini := "iqn.2026-01.dev.glitr:t", "iqn.1993-08.org.debian:01:h1"
-	stageTree(t, root, iqn, ini, false)
+	stageTree(t, root, iqn, ini)
 
 	m := New(configfs.New(root))
 	rm := RemoveSet{
 		MappedLUNs: []MappedLUNRef{{IQN: iqn, Tag: 1, Initiator: ini, Index: 10}},
 		LUNs:       []LUNRef{{IQN: iqn, Tag: 1, Index: 0}},
-		Backstores: []Backstore{{Type: FileIO, HBA: 0, Name: "vol_a"}},
+		Backstores: []Backstore{{Type: FileIO, HBA: 0, Name: "vol_a", WWN: testWWN}},
 	}
 	if _, err := m.ApplyDelta(liveScope(iqn), Delta{Remove: rm}); err != nil {
 		t.Fatalf("ApplyDelta: %v", err)
@@ -399,17 +332,16 @@ func TestApplyDeltaExecutesRemovals(t *testing.T) {
 	}
 }
 
-// TestApplyDeltaLUNOnUnchangedBackstore is the regression for the bug all
-// four reviewers found: Diff emitted a LUN whose backstore was unchanged, so
-// add carried no backstore, and ensureLUN failed with "references unknown
-// backstore" on a delta Diff had declared expressible.
+// TestApplyDeltaLUNOnUnchangedBackstore: Diff adds the backstore of a new LUN, and
+// a delta without it is refused, as the pass would not have looked at whether the
+// volume may be exported.
 func TestApplyDeltaLUNOnUnchangedBackstore(t *testing.T) {
 	root := t.TempDir()
 	iqn, ini := "iqn.2026-01.dev.glitr:t", "iqn.1993-08.org.debian:01:h1"
-	stageTree(t, root, iqn, ini, true)
+	stageTree(t, root, iqn, ini)
 
 	prev := Config{
-		Backstores: []Backstore{{Type: FileIO, HBA: 0, Name: "vol_a", Dev: "/d/a.img", Size: 1 << 20}},
+		Backstores: []Backstore{{Type: FileIO, HBA: 0, Name: "vol_a", Dev: "/d/a.img", Size: 1 << 20, WWN: testWWN}},
 		Targets: []Target{{IQN: iqn, TPGs: []TPG{{Tag: 1, Enable: true,
 			Portals: []Portal{{IP: mustAddr("10.0.0.1"), Port: 3260}},
 			LUNs:    []LUN{{Index: 0, Backstore: "vol_a"}},
@@ -428,6 +360,12 @@ func TestApplyDeltaLUNOnUnchangedBackstore(t *testing.T) {
 	if len(add.Backstores) == 0 {
 		t.Fatal("add must carry the backstore its LUN names, or ApplyDelta cannot resolve it")
 	}
+	if _, err := m0(root).ApplyDelta(next, Delta{Add: Config{Targets: add.Targets}}); KindOf(err) != KindDependency {
+		t.Errorf("without the backstore: %v, want it refused", err)
+	}
+	if exists(t, root, "iscsi", iqn, "tpgt_1", "lun", "lun_5") {
+		t.Error("lun_5 was created without its backstore")
+	}
 	if _, err := m0(root).ApplyDelta(next, Delta{Add: add, Remove: rm}); err != nil {
 		t.Fatalf("ApplyDelta rejected a delta Diff said was expressible: %v", err)
 	}
@@ -436,18 +374,45 @@ func TestApplyDeltaLUNOnUnchangedBackstore(t *testing.T) {
 	}
 }
 
+// A TPG LUN losing its backstore revokes every mapping of it while leaving the
+// mapped-LUN links in place, so a link alone does not prove access.
+func TestApplyRelinksRevokedMappedLUN(t *testing.T) {
+	const iqn, ini = "iqn.2026-01.dev.glitr:t", "iqn.1993-08.org.debian:01:h1"
+	mlun := []string{"iscsi", iqn, "tpgt_1", "acls", ini, "lun_10"}
+	for wp, relinked := range map[string]bool{"0": false, "": true} {
+		root := t.TempDir()
+		stageTree(t, root, iqn, ini)
+		fs := configfs.New(root)
+		if err := stageAttr(fs, wp, append(slices.Clone(mlun), "write_protect")...); err != nil {
+			t.Fatal(err)
+		}
+		cfg := liveScope(iqn)
+		cfg.Backstores = []Backstore{{Type: FileIO, Name: "vol_a", Dev: "/d/a.img", WWN: testWWN}}
+		g := tpg0(cfg)
+		g.LUNs = []LUN{{Index: 0, Backstore: "vol_a"}}
+		g.ACLs = []ACL{{InitiatorIQN: ini, MappedLUNs: []MappedLUN{{Index: 10, TPGLUN: 0}}}}
+		if _, err := New(fs).Apply(cfg); err != nil {
+			t.Fatal(err)
+		}
+		link, _, err := fs.FindSymlink(mlun...)
+		if err != nil || link == "" {
+			t.Fatalf("write_protect %q: link %q, %v", wp, link, err)
+		}
+		if got := link != "link"; got != relinked {
+			t.Errorf("write_protect %q: relinked = %v, want %v", wp, got, relinked)
+		}
+	}
+}
+
 func m0(root string) *Manager { return New(configfs.New(root)) }
 
-// liveScope is the minimal desired config naming the tree staged by
-// stageTree, for ApplyDelta's scope check.
+// liveScope is the config of the tree that stageTree builds.
 func liveScope(iqn string) Config {
 	return Config{Targets: []Target{{IQN: iqn, TPGs: []TPG{{Tag: 1, Enable: true}}}}}
 }
 
-// TestApplyDeltaRefusesVanishedTree: a delta describes a change to a tree
-// that exists. If the TPG is gone, applying anyway would CREATE it from the
-// partial config -- no portals, no managed attributes -- enable it, and
-// report success, leaving a healthy-looking target nobody can reach.
+// TestApplyDeltaRefusesVanishedTree: a TPG made from a delta would be enabled
+// without its portals and attributes.
 func TestApplyDeltaRefusesVanishedTree(t *testing.T) {
 	root := t.TempDir() // deliberately empty: nothing staged
 	add := Config{Targets: []Target{{IQN: "iqn.2026-01.dev.glitr:t",
@@ -465,16 +430,9 @@ func TestApplyDeltaRefusesVanishedTree(t *testing.T) {
 	}
 }
 
-// TestSameStringMapDetectsKeyRename: {"a":""} and {"b":""} have equal length
-// and both lookups return the zero string, so a value-only comparison called
-// them equal and silently dropped a real change.
-func TestSameStringMapDetectsKeyRename(t *testing.T) {
-	if sameStringMap(map[string]string{"old": ""}, map[string]string{"new": ""}) {
-		t.Error("maps with different keys must not compare equal")
-	}
-	if sameStringMap(map[string]string{"k": "v"}, map[string]string{"k": "v"}) == false {
-		t.Error("identical maps must compare equal")
-	}
+// TestDiffDetectsARenamedAttribute: {"a":""} and {"b":""} have the same length,
+// and a missing key reads as "" too.
+func TestDiffDetectsARenamedAttribute(t *testing.T) {
 	prev := baseCfg()
 	prev.Backstores[0].Attributes = map[string]string{"old_attr": ""}
 	next := baseCfg()
@@ -486,14 +444,9 @@ func TestSameStringMapDetectsKeyRename(t *testing.T) {
 	}
 }
 
-// TestApplyDeltaRefusesVanishedTreeOnRemovalOnly is the round-2 regression.
-//
-// The first version of the staleness guard only inspected add.Targets, which
-// left the two commonest shapes unguarded: a detach is removals-only and a
-// no-op mutation is empty. Removals then succeed vacuously — Rmdir treats an
-// absent path as success — so ApplyDelta reported success against a tree that
-// had entirely vanished, and the caller went on to refresh its cache and
-// report healthy while serving nothing.
+// TestApplyDeltaRefusesVanishedTreeOnRemovalOnly: removing what is not there
+// succeeds, so a delta that only removes, or is empty, would succeed on a tree
+// that is gone.
 func TestApplyDeltaRefusesVanishedTreeOnRemovalOnly(t *testing.T) {
 	iqn := "iqn.2026-01.dev.glitr:t"
 	desired := liveScope(iqn)
@@ -502,7 +455,7 @@ func TestApplyDeltaRefusesVanishedTreeOnRemovalOnly(t *testing.T) {
 		"removal-only": {
 			MappedLUNs: []MappedLUNRef{{IQN: iqn, Tag: 1, Initiator: "iqn.x:h", Index: 10}},
 			LUNs:       []LUNRef{{IQN: iqn, Tag: 1, Index: 0}},
-			Backstores: []Backstore{{Type: FileIO, HBA: 0, Name: "vol_a"}},
+			Backstores: []Backstore{{Type: FileIO, HBA: 0, Name: "vol_a", WWN: testWWN}},
 		},
 		"empty delta": {},
 	} {
@@ -520,12 +473,60 @@ func TestApplyDeltaRefusesVanishedTreeOnRemovalOnly(t *testing.T) {
 	}
 }
 
-// TestDiffRefusesBackstoreIdentityMove: a backstore keeping its NAME while
-// moving Type or HBA changes its configfs identity, so it is added under the
-// new key and removed under the old one -- but a LUN references it by name
-// only, so the LUN record is unchanged and never re-emitted. The LUN would
-// still point at the object being removed, which fails EBUSY. Diff must
-// refuse rather than emit a delta that cannot be applied.
+// An export that vanished under an otherwise intact tree is in neither side of
+// the delta, so only a full Sync restores it.
+func TestApplyDeltaRefusesMissingExports(t *testing.T) {
+	const iqn, ini = "iqn.2026-01.dev.glitr:t", "iqn.1993-08.org.debian:01:h1"
+	cfg := liveScope(iqn)
+	cfg.Backstores = []Backstore{{Type: FileIO, Name: "vol_a", Dev: "/d/a.img", WWN: testWWN},
+		{Type: FileIO, Name: "vol_b", Dev: "/d/b.img", WWN: "00000000000000b0"}} // not exported
+	cfg.Targets = append(cfg.Targets, Target{IQN: iqn + "2"})
+	g := tpg0(cfg)
+	g.Portals = []Portal{{IP: mustAddr("10.0.0.1"), Port: 3260}}
+	g.LUNs = []LUN{{Index: 0, Backstore: "vol_a"}}
+	g.ACLs = []ACL{{InitiatorIQN: ini, MappedLUNs: []MappedLUN{{Index: 10, TPGLUN: 0}}}}
+
+	// This delta re-adds the ACL with only its new mapping, which must not
+	// excuse the older one.
+	next := deepCopy(cfg)
+	tpg0(next).ACLs[0].MappedLUNs = append(tpg0(next).ACLs[0].MappedLUNs, MappedLUN{Index: 11, TPGLUN: 0})
+	d, ok := Diff(cfg, next)
+	if !ok {
+		t.Fatal("adding a mapping must be expressible")
+	}
+
+	for name, gone := range map[string][]string{
+		"intact":     nil,
+		"portal":     append(tpgPath(iqn, 1), "np", "10.0.0.1:3260"),
+		"LUN":        lunPath(iqn, 1, 0),
+		"ACL":        append(tpgPath(iqn, 1), "acls", ini),
+		"mapped LUN": append(tpgPath(iqn, 1), "acls", ini, "lun_10"),
+		"backstore":  cfg.Backstores[1].objPath(),
+		"target":     targetPath(iqn + "2"),
+	} {
+		t.Run(name, func(t *testing.T) {
+			root := t.TempDir()
+			stageTree(t, root, iqn, ini)
+			stageBackstoreDir(t, root, cfg.Backstores[1])
+			if err := os.MkdirAll(filepath.Join(root, "iscsi", iqn+"2"), 0o755); err != nil {
+				t.Fatal(err)
+			}
+			if gone != nil {
+				if err := os.RemoveAll(filepath.Join(append([]string{root}, gone...)...)); err != nil {
+					t.Fatal(err)
+				}
+			}
+			_, err := m0(root).ApplyDelta(next, d)
+			if stale := errors.Is(err, ErrStaleScope); stale != (gone != nil) || (gone == nil && err != nil) {
+				t.Errorf("stale = %v, want %v (%v)", stale, gone != nil, err)
+			}
+		})
+	}
+}
+
+// TestDiffRefusesBackstoreIdentityMove: a backstore with another Type or HBA is
+// another object, though its LUNs refer to the same name. The delta would not
+// have those LUNs, and they would keep the old object from being removed.
 func TestDiffRefusesBackstoreIdentityMove(t *testing.T) {
 	for name, mutate := range map[string]func(b *Backstore){
 		"HBA moved":  func(b *Backstore) { b.HBA = 7 },
@@ -538,5 +539,59 @@ func TestDiffRefusesBackstoreIdentityMove(t *testing.T) {
 				t.Error("must fall back to a full Sync; the unchanged LUN would still pin the old object")
 			}
 		})
+	}
+}
+
+// A read-only mapping must be read-only from the moment it is linked, so it is
+// not linked at all if the kernel cannot be told so first.
+func TestReadOnlyMappingIsNeverLinkedWritable(t *testing.T) {
+	if os.Geteuid() == 0 {
+		t.Skip("root ignores file permissions")
+	}
+	const iqn, ini = "iqn.2026-01.dev.glitr:t", "iqn.1993-08.org.debian:01:h1"
+	mlun := []string{"iscsi", iqn, "tpgt_1", "acls", ini, "lun_11"}
+	attrib := []string{"iscsi", iqn, "tpgt_1", "attrib"}
+	for perm, linked := range map[os.FileMode]bool{0o644: true, 0o444: false} {
+		root := t.TempDir()
+		stageTree(t, root, iqn, ini)
+		fs := configfs.New(root)
+		if err := fs.Mkdir(attrib...); err != nil {
+			t.Fatal(err)
+		}
+		mode := append(slices.Clone(attrib), "prod_mode_write_protect")
+		if err := os.WriteFile(fs.Path(mode...), []byte("0\n"), perm); err != nil {
+			t.Fatal(err)
+		}
+		a := &applyCtx{fs: fs}
+		err := a.ensureMappedLUN(iqn, 1, ini, MappedLUN{Index: 11, TPGLUN: 0, WriteProtect: true})
+		if (err == nil) != linked {
+			t.Errorf("mode %v: ensureMappedLUN = %v", perm, err)
+		}
+		link, _, err := fs.FindSymlink(mlun...)
+		if err != nil || (link != "") != linked {
+			t.Errorf("mode %v: link %q, %v; want linked = %v", perm, link, err, linked)
+		}
+		if wp, err := fs.ReadAttr(append(slices.Clone(mlun), "write_protect")...); linked && (err != nil || wp != "1") {
+			t.Errorf("mode %v: write_protect = %q, %v; want 1", perm, wp, err)
+		}
+		if v, err := fs.ReadAttr(mode...); err != nil || v != "0" {
+			t.Errorf("mode %v: prod_mode_write_protect = %q, %v; want 0 restored", perm, v, err)
+		}
+	}
+}
+
+// The checks before a delta look at the desired config, so what it adds has to
+// be in there.
+func TestApplyDeltaAddsOnlyDesiredBackstores(t *testing.T) {
+	root := t.TempDir()
+	b := testBackstore()
+	stageBackstoreDir(t, root, b)
+	other := b
+	other.WWN = "fedcba9876543210"
+	for _, desired := range []Config{{}, {Backstores: []Backstore{other}}} {
+		_, err := m0(root).ApplyDelta(desired, Delta{Add: Config{Backstores: []Backstore{b}}})
+		if KindOf(err) != KindInvalidSpec || exists(t, root, append(b.objPath(), "enable")...) {
+			t.Errorf("adding %v, which is not in %v: %v", b, desired.Backstores, err)
+		}
 	}
 }

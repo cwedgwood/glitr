@@ -5,6 +5,7 @@ import (
 	"encoding/hex"
 	"fmt"
 	"maps"
+	"regexp"
 	"slices"
 	"strconv"
 	"strings"
@@ -46,86 +47,34 @@ func alias() string {
 	return hex.EncodeToString(b[:])
 }
 
-// sortedKeys returns the map keys in deterministic order.
-//
-// Generic over the value type because callers hold several different maps and
-// a per-type copy of eight lines is how the two versions of a helper drift
-// apart. slices.Sorted(maps.Keys(m)) is the whole implementation.
 func sortedKeys[V any](m map[string]V) []string {
 	return slices.Sorted(maps.Keys(m))
 }
 
-// parseInfoMode extracts the backing mode from a fileio object's info line,
-// or "" if absent. The kernel emits exactly two values, from fbd_flags alone:
-// "Buffered-WCE" when the file was opened without O_DSYNC, "O_DSYNC" when it
-// was (linux v6.6 drivers/target/target_core_file.c:963-966). It does NOT
-// consult attrib/emulate_write_cache, which makes this the one honest
-// observable for a mode that is otherwise create-time-only and invisible.
-//
-// The token is taken up to whitespace, NOT up to a non-letter: "Buffered-WCE"
-// contains a hyphen, and a [A-Za-z_] scan silently truncates it to "Buffered"
-// -- a real mismeasurement this parser exists to make impossible.
-// Only the two values the kernel actually emits are returned. Anything else
-// -- including a token a LATER kernel might introduce -- comes back "", which
-// every caller already treats as "cannot tell".
-//
-// That matters because the fallback is not symmetric. constrainWriteCache
-// derives live WCE as `"0" unless the mode is Buffered-WCE`, so an
-// unrecognised token would be read as WRITE-THROUGH: the library would report
-// that an acknowledged write is on stable storage while the file was opened
-// without O_DSYNC. Claiming durability the device does not have is the one
-// direction this must never fail in, and "the kernel will not change this
-// string" is exactly the assumption a library nobody is maintaining cannot
-// afford to make.
-//
-// Found by fuzzing: parseInfoMode("Mode: 0") returned "0".
-func parseInfoMode(info string) string {
-	const key = "Mode: "
-	_, after, ok := strings.Cut(info, key)
-	if !ok {
-		return ""
-	}
-	rest := after
-	if j := strings.IndexAny(rest, " \t\n"); j >= 0 {
-		rest = rest[:j]
-	}
-	switch rest {
-	case "O_DSYNC", "Buffered-WCE":
-		return rest
-	}
-	return ""
-}
+// fileioInfo matches the end of a fileio info line. It is anchored there
+// because the kernel prints the backing filename, unescaped, just before these
+// fields (linux v6.6 drivers/target/target_core_file.c,
+// fd_show_configfs_dev_params).
+var fileioInfo = regexp.MustCompile(`  Size: (\d+)  Mode: (\S+)(\s+Async: \d+)?\s*$`)
 
-// parseInfoSize extracts the byte size from a fileio object's info line
-// (which contains "Size: <n>"), or -1 if it cannot be parsed. The line
-// also contains "SectorSize: <n>", so the match requires a word boundary
-// (the "Size: " must not be preceded by a letter).
-func parseInfoSize(info string) int64 {
-	const key = "Size: "
-	for i := 0; ; {
-		j := strings.Index(info[i:], key)
-		if j < 0 {
-			return -1
-		}
-		pos := i + j
-		if pos == 0 || !isLetterByte(info[pos-1]) {
-			rest := info[pos+len(key):]
-			k := 0
-			for k < len(rest) && rest[k] >= '0' && rest[k] <= '9' {
-				k++
-			}
-			if k > 0 {
-				if n, err := strconv.ParseInt(rest[:k], 10, 64); err == nil {
-					return n
-				}
-			}
-		}
-		i = pos + len(key)
+// parseInfo extracts the byte size and backing mode from a fileio object's info
+// line. The size is -1 if the line cannot be parsed. The mode is "" unless it
+// is one of the two values the kernel emits: "O_DSYNC", or "Buffered-WCE" for a
+// file opened without O_DSYNC. A token from a later kernel must not be mistaken
+// for either, since callers derive a durability claim from it.
+func parseInfo(info string) (size int64, mode string) {
+	m := fileioInfo.FindStringSubmatch(info)
+	if m == nil {
+		return -1, ""
 	}
-}
-
-func isLetterByte(c byte) bool {
-	return (c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z')
+	size, err := strconv.ParseInt(m[1], 10, 64)
+	if err != nil {
+		return -1, ""
+	}
+	if m[2] == "O_DSYNC" || m[2] == "Buffered-WCE" {
+		mode = m[2]
+	}
+	return size, mode
 }
 
 // isHex16 reports whether s is exactly 16 lowercase hex digits.

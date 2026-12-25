@@ -10,13 +10,10 @@ import (
 	"github.com/cwedgwood/glitr/lio/configfs"
 )
 
-// kernelTPGAttrs is what the KERNEL exposes, recorded independently of what
-// the code chooses to manage so the two can be compared.
-//
-// MEASURED on Azure Linux 3.0, kernel 6.6.144.1-1.azl3, by listing
-// iscsi/<iqn>/tpgt_N/attrib/ on a freshly created TPG. All thirteen are mode
-// 0644, and each was written to a different value successfully with the TPG
-// both disabled and enabled.
+// kernelTPGAttrs is what the kernel has in tpgt_N/attrib/ of a new TPG, listed
+// on Azure Linux 3.0, kernel 6.6.144.1-1.azl3. All thirteen are mode 0644, and
+// accepted another value with the TPG disabled and enabled. It is kept apart
+// from the list in the code so that the two can be compared.
 var kernelTPGAttrs = []string{
 	"authentication", "cache_dynamic_acls", "default_cmdsn_depth", "default_erl",
 	"demo_mode_discovery", "demo_mode_write_protect", "fabric_prot_type",
@@ -24,22 +21,15 @@ var kernelTPGAttrs = []string{
 	"prod_mode_write_protect", "t10_pi", "tpg_enabled_sendtargets",
 }
 
-// TestTPGAttributesSurviveARoundTrip: lish would set ANY TPG attribute, while
-// discovery read back only three, so anything else was written to the kernel
-// and never read again -- present until the next reboot, then silently gone.
-// A configuration that disappears on restart is worse than one that is
-// refused, because nothing reports it.
-//
-// The gap was self-demonstrating: lio/live_test.go sets cache_dynamic_acls,
-// which was one of the lost ones. This walks the same path a save/restore
-// takes -- Discover, then feed the result back through Apply -- and requires
-// the value to survive.
+// TestTPGAttributesSurviveARoundTrip: what Discover returns, applied to an
+// empty tree, must give the same attributes. One that Discover left out would
+// be lost when the config is restored.
 func TestTPGAttributesSurviveARoundTrip(t *testing.T) {
 	const iqn = "iqn.2026-01.example:t"
 	root := t.TempDir()
 	fs := configfs.New(root)
 
-	// Stage a TPG carrying a value for every attribute the kernel exposes.
+	// Every attribute the kernel has gets a value.
 	base := filepath.Join(root, "iscsi", iqn, "tpgt_1")
 	for _, d := range []string{"attrib", "np", "lun", "acls", "param"} {
 		if err := os.MkdirAll(filepath.Join(base, d), 0o755); err != nil {
@@ -49,11 +39,7 @@ func TestTPGAttributesSurviveARoundTrip(t *testing.T) {
 	if err := os.WriteFile(filepath.Join(base, "enable"), []byte("1\n"), 0o644); err != nil {
 		t.Fatal(err)
 	}
-	// Staged from the MEASURED kernel set, deliberately not from
-	// discoveredTPGAttrs. Driving both the fixture and the assertion off the
-	// same variable made this tautological: with the old three-key list it
-	// staged three keys, checked three, and passed -- unable to detect the
-	// very narrowing it exists to catch.
+	// From the measured list, as the code's own list can't show what it lacks.
 	want := map[string]string{}
 	for i, k := range kernelTPGAttrs {
 		v := itoa(i + 1) // distinct per key, so a mix-up is visible
@@ -79,14 +65,8 @@ func TestTPGAttributesSurviveARoundTrip(t *testing.T) {
 		}
 	}
 
-	// The APPLY half. Discovery alone proves the keys can be READ; a save is
-	// only useful if restoring it puts the values back. An earlier version of
-	// this test stopped above while its comment claimed it fed the result
-	// through Apply, so it could not have failed if restore wrote a key
-	// wrongly, in an unsafe order, or not at all.
-	//
-	// Applied onto a SECOND, empty tree rather than the one just read, so a
-	// value that was never written cannot be mistaken for one that survived.
+	// Applied to a second, empty tree, so that a value never written can't be
+	// taken for one that was kept.
 	dstRoot := t.TempDir()
 	dstBase := filepath.Join(dstRoot, "iscsi", iqn, "tpgt_1")
 	for _, d := range []string{"attrib", "np", "lun", "acls", "param"} {
@@ -97,8 +77,8 @@ func TestTPGAttributesSurviveARoundTrip(t *testing.T) {
 	if err := os.WriteFile(filepath.Join(dstBase, "enable"), []byte("0\n"), 0o644); err != nil {
 		t.Fatal(err)
 	}
-	// Every attribute starts at a value the config does NOT ask for, so a key
-	// Apply skips stays visibly wrong instead of matching by luck.
+	// Each starts at a value the config doesn't ask for, so one that Apply
+	// skips shows.
 	for _, k := range kernelTPGAttrs {
 		if err := os.WriteFile(filepath.Join(dstBase, "attrib", k), []byte("999\n"), 0o644); err != nil {
 			t.Fatal(err)
@@ -126,12 +106,8 @@ func TestTPGAttributesSurviveARoundTrip(t *testing.T) {
 	}
 }
 
-// TestApplySkipsATPGAttributeThisKernelLacks: discoverTPG tolerates ENOENT
-// because a key may be absent on an older kernel, so a config discovered on
-// one kernel can legitimately name a key another does not have. ensureTPG
-// treated that as fatal, which -- once the managed set went from 3 keys to 13
-// -- turned a restore onto such a kernel into a total reconcile failure, and
-// applianced runs under Restart=on-failure.
+// TestApplySkipsATPGAttributeThisKernelLacks: a config discovered on one kernel
+// can name an attribute that another doesn't have.
 func TestApplySkipsATPGAttributeThisKernelLacks(t *testing.T) {
 	const iqn = "iqn.2026-01.example:t"
 	root := t.TempDir()
@@ -162,7 +138,7 @@ func TestApplySkipsATPGAttributeThisKernelLacks(t *testing.T) {
 	if err != nil {
 		t.Fatalf("an attribute this kernel does not expose must be skipped, not fatal: %v", err)
 	}
-	// The supported one must still have been applied.
+	// The one it has is still applied.
 	got, err := os.ReadFile(filepath.Join(base, "attrib", "authentication"))
 	if err != nil {
 		t.Fatal(err)
@@ -170,56 +146,45 @@ func TestApplySkipsATPGAttributeThisKernelLacks(t *testing.T) {
 	if strings.TrimSpace(string(got)) != "1" {
 		t.Errorf("the supported attribute must still be applied, got %q", got)
 	}
-	// And the skip must be reported rather than passed over in silence.
+	// The other is reported.
 	var noted bool
-	for _, n := range rep.Changes {
-		if strings.Contains(n, "login_keys_workaround") && strings.Contains(n, "not supported") {
+	for _, d := range rep.Drift {
+		if d.Attr == "login_keys_workaround" && strings.Contains(d.String(), "not supported") {
 			noted = true
 		}
 	}
-	if !noted {
+	if !noted || len(rep.Drift) != 1 {
 		t.Errorf("skipping an attribute must be recorded, or a configuration silently "+
-			"does not take effect: %v", rep.Changes)
+			"does not take effect: %v", rep.Drift)
 	}
 }
 
-// TestCacheDynamicACLsIsDiscovered names the specific attribute the project's
-// own live test sets, so the regression that motivated this cannot come back
-// unnoticed.
+// TestCacheDynamicACLsIsDiscovered: together with generate_node_acls it decides
+// whether any initiator is admitted.
 func TestCacheDynamicACLsIsDiscovered(t *testing.T) {
 	if !slices.Contains(discoveredTPGAttrs, "cache_dynamic_acls") {
-		t.Error("cache_dynamic_acls is set by lio/live_test.go and must round-trip; " +
+		t.Error("cache_dynamic_acls is set by lio/livetest and must round-trip; " +
 			"without it the live test configures something that vanishes on reboot")
 	}
 }
 
-// TestDiscoveredTPGAttrsMatchesTheKernel pins the measured set. If a kernel
-// gains or renames an attribute this list does not silently disagree with it
-// -- the live suite is what would catch that, and this records what was
-// measured so the comparison is possible.
+// TestDiscoveredTPGAttrsMatchesTheKernel compares the code's list with the
+// measured one.
 func TestDiscoveredTPGAttrsMatchesTheKernel(t *testing.T) {
-	// MEASURED on Azure Linux 3.0, kernel 6.6.144.1-1.azl3, by listing
-	// iscsi/<iqn>/tpgt_N/attrib/ on a freshly created TPG. All are mode 0644
-	// and all were written successfully with the TPG both disabled and enabled.
 	if !slices.Equal(slices.Sorted(slices.Values(discoveredTPGAttrs)), slices.Sorted(slices.Values(kernelTPGAttrs))) {
 		t.Errorf("the managed set no longer matches what was measured on the kernel:\n"+
 			"  managed:  %v\n  measured: %v", discoveredTPGAttrs, kernelTPGAttrs)
 	}
 }
 
-// TestATPGAttributeThatDoesNotStickIsNotReportedAsApplied.
+// TestATPGAttributeThatDoesNotStickIsNotReportedAsApplied: some TPG attributes
+// accept a write and don't apply it. The kernel ignores cache_dynamic_acls=0
+// while generate_node_acls is 1 (iscsit_ta_cache_dynamic_acls in linux v6.6
+// drivers/target/iscsi/iscsi_target_tpg.c), and setting generate_node_acls to 1
+// also sets cache_dynamic_acls (iscsit_ta_generate_node_acls).
 //
-// Some iSCSI TPG setters accept a write and silently decline to apply it,
-// returning 0 without changing the value: writing cache_dynamic_acls=0 while
-// generate_node_acls=1 hits an early return at linux v6.6
-// drivers/target/iscsi/iscsi_target_tpg.c:729-732, and setting
-// generate_node_acls=1 forces cache_dynamic_acls=1 from the other direction
-// (:683-687). The write reports success, so without a read-back the change
-// note claims a value that never took effect.
-//
-// A plain tmpdir file cannot model that -- it keeps whatever is written. A
-// symlink to /dev/null can: the write is accepted and discarded, and the read
-// comes back empty, which is exactly "accepted, not applied".
+// A link to /dev/null stands for such an attribute: it accepts the write and
+// reads back empty.
 func TestATPGAttributeThatDoesNotStickIsNotReportedAsApplied(t *testing.T) {
 	const iqn = "iqn.2026-01.example:t"
 	root := t.TempDir()
@@ -245,22 +210,48 @@ func TestATPGAttributeThatDoesNotStickIsNotReportedAsApplied(t *testing.T) {
 	if err != nil {
 		t.Fatalf("a silently-declined write must not be fatal: %v", err)
 	}
-	var claimed, reported bool
 	for _, n := range rep.Changes {
-		if !strings.Contains(n, "cache_dynamic_acls") {
-			continue
-		}
-		if strings.Contains(n, "NOT APPLIED") {
-			reported = true
-		} else {
-			claimed = true
+		if strings.Contains(n, "cache_dynamic_acls") {
+			t.Errorf("the change note claims a value the kernel did not keep: %v", rep.Changes)
 		}
 	}
-	if claimed {
-		t.Errorf("the change note claims a value the kernel did not keep: %v", rep.Changes)
+	// VerifyDrift must report it too.
+	for what, drift := range map[string][]AttrDrift{
+		"Apply": rep.Drift, "VerifyDrift": New(configfs.New(root)).VerifyDrift(cfg),
+	} {
+		if len(drift) != 1 || drift[0].Target != iqn || drift[0].Attr != "cache_dynamic_acls" {
+			t.Errorf("%s: a write that did not take effect must be reported, not passed over "+
+				"in silence: %v", what, drift)
+		}
 	}
-	if !reported {
-		t.Errorf("a write that did not take effect must be reported, not passed over "+
-			"in silence: %v", rep.Changes)
+	cfg.Targets[0].IQN += "2"
+	if drift := New(configfs.New(root)).VerifyDrift(cfg); len(drift) != 0 {
+		t.Errorf("a target that does not exist yet is not drift: %v", drift)
+	}
+}
+
+// The kernel ignores cache_dynamic_acls=0 while generate_node_acls is 1.
+func TestCacheDynamicACLsIsSetAfterGenerateNodeACLs(t *testing.T) {
+	const iqn = "iqn.2026-01.example:t"
+	root := t.TempDir()
+	stageTPG(t, root, iqn, 1)
+	fs := configfs.New(root)
+	for _, k := range []string{"cache_dynamic_acls", "generate_node_acls"} {
+		if err := os.MkdirAll(fs.Path(append(tpgPath(iqn, 1), "attrib")...), 0o755); err != nil {
+			t.Fatal(err)
+		}
+		if err := stageAttr(fs, "1", append(tpgPath(iqn, 1), "attrib", k)...); err != nil {
+			t.Fatal(err)
+		}
+	}
+	rep, err := New(fs).Apply(Config{Targets: []Target{{IQN: iqn, TPGs: []TPG{{
+		Tag:        1,
+		Attributes: map[string]string{"cache_dynamic_acls": "0", "generate_node_acls": "0"},
+	}}}}})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(rep.Changes) < 2 || !strings.Contains(rep.Changes[0], "generate_node_acls=0") {
+		t.Errorf("changes = %q, want generate_node_acls set first", rep.Changes)
 	}
 }

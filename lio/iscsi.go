@@ -1,20 +1,50 @@
 package lio
 
 import (
+	"errors"
+	"fmt"
 	"os"
 	"slices"
 
 	"github.com/cwedgwood/glitr/lio/configfs"
 )
 
-// ensureTarget creates iscsi/<iqn> if absent.
+// ensureTargets builds every target up to its LUNs, restores saved reservations,
+// and only then gives hosts their access and sets the TPGs' enable flags.
+func (a *applyCtx) ensureTargets(targets []Target) error {
+	for _, t := range targets {
+		if err := a.ensureTarget(t); err != nil {
+			return err
+		}
+	}
+	if err := a.restoreReservations(); err != nil {
+		return err
+	}
+	targets = a.withoutHeld(targets)
+	for _, t := range targets {
+		for _, g := range t.TPGs {
+			for _, acl := range g.ACLs {
+				if err := a.ensureACL(t.IQN, g.Tag, acl); err != nil {
+					return err
+				}
+			}
+		}
+	}
+	for _, t := range targets {
+		for _, g := range t.TPGs {
+			if err := a.ensureEnable(t.IQN, g); err != nil {
+				return err
+			}
+		}
+	}
+	return nil
+}
+
+// ensureTarget creates iscsi/<iqn> if absent, and its TPGs. It neither enables
+// them nor maps hosts; see ensureTargets.
 func (a *applyCtx) ensureTarget(t Target) error {
 	id := "target/" + t.IQN
-	// The iSCSI fabric group (<root>/iscsi) is a "makable" configfs group
-	// that is NOT auto-created when iscsi_target_mod loads, and configfs is
-	// volatile (empty after every boot). Ensure it exists so a target can be
-	// created on a freshly-booted host without external host-prep — this is
-	// what lets applianced/lish come up after a reboot. Idempotent.
+	// Loading iscsi_target_mod doesn't create the iscsi directory; mkdir does.
 	if err := a.fs.Mkdir("iscsi"); err != nil {
 		return errf(classifyCreate(err, KindConfigfs), "apply", id, err)
 	}
@@ -34,10 +64,10 @@ func (a *applyCtx) ensureTarget(t Target) error {
 	return nil
 }
 
-// ensureTPG reconciles a TPG and its children in dependency order:
-// portals, LUNs, ACLs, then the enable flag last.
+// ensureTPG reconciles a TPG, its portals and its LUNs. It leaves the ACLs and
+// the enable flag to ensureTargets.
 func (a *applyCtx) ensureTPG(iqn string, tpg TPG) error {
-	id := "tpg/" + iqn + "/tpgt_" + itoa(tpg.Tag)
+	id := tpgID(iqn, tpg.Tag)
 	if ok, err := a.fs.Exists(tpgPath(iqn, tpg.Tag)...); err != nil {
 		return errf(KindConfigfs, "apply", id, err)
 	} else if !ok {
@@ -47,59 +77,9 @@ func (a *applyCtx) ensureTPG(iqn string, tpg TPG) error {
 		a.note("created " + id)
 	}
 
-	// Attributes (attrib/*) — only manage listed keys.
-	//
-	// An attribute this kernel does not expose is SKIPPED, not fatal, mirroring
-	// discoverTPG. The two have to agree: discover tolerates ENOENT because a
-	// key may be absent on an older kernel, so a config discovered on one
-	// kernel can legitimately name a key another does not have. Since the
-	// managed set went from 3 keys to 13, a `lish save` taken on 6.6 and
-	// restored onto a kernel missing any ONE of them failed the entire
-	// reconcile -- under Restart=on-failure, that is a crash loop over a
-	// setting the appliance does not depend on.
-	//
-	// Skipping is the over-fence direction: the key keeps whatever value the
-	// kernel defaults it to, and the note records that it was not applied, so
-	// nothing silently claims a setting took effect.
-	for _, k := range sortedKeys(tpg.Attributes) {
-		want := tpg.Attributes[k]
-		p := append(tpgPath(iqn, tpg.Tag), "attrib", k)
-		cur, err := a.fs.ReadAttr(p...)
-		if err != nil {
-			if os.IsNotExist(err) {
-				a.note(id + " attrib/" + k + " not supported by this kernel, skipped")
-				continue
-			}
-			return errf(KindConfigfs, "apply", id+" attrib/"+k, err)
-		}
-		if cur != want {
-			if err := a.fs.WriteAttr(want, p...); err != nil {
-				return errf(KindKernelRejected, "apply", id+" attrib/"+k, err)
-			}
-			// READ BACK, because some iSCSI TPG setters accept a write and
-			// silently decline to apply it -- they return 0 without changing
-			// the value, so the write cannot be distinguished from a
-			// successful one by its error alone.
-			//
-			// cache_dynamic_acls is the case in hand: writing 0 while
-			// generate_node_acls is 1 hits an early "Skipping
-			// cache_dynamic_acls=0 when generate_node_acls=1" return
-			// (linux v6.6 drivers/target/iscsi/iscsi_target_tpg.c:729-732), and
-			// setting generate_node_acls=1 forces cache_dynamic_acls=1 from
-			// the other direction (:683-687). Without this read-back the change
-			// note claimed a value that never took effect, which is the
-			// project's own "do not claim more than was established" rule
-			// applied to a report the operator reads.
-			if after, rerr := a.fs.ReadAttr(p...); rerr == nil && after != want {
-				a.note(id + " attrib/" + k + "=" + want +
-					" NOT APPLIED (kernel kept " + after + ")")
-				continue
-			}
-			a.note(id + " attrib/" + k + "=" + want)
-		}
+	if err := a.ensureTPGAttrs(iqn, tpg); err != nil {
+		return err
 	}
-
-	// Wildcards first, then everything else -- see portalApplyOrder.
 	for _, p := range portalApplyOrder(tpg.Portals) {
 		if err := a.ensurePortal(iqn, tpg.Tag, p); err != nil {
 			return err
@@ -110,13 +90,61 @@ func (a *applyCtx) ensureTPG(iqn string, tpg TPG) error {
 			return err
 		}
 	}
-	for _, acl := range tpg.ACLs {
-		if err := a.ensureACL(iqn, tpg.Tag, acl); err != nil {
-			return err
+	return nil
+}
+
+// ensureTPGAttrs writes tpg's listed attributes. One that this kernel lacks is
+// skipped, as discoverTPG does, and becomes drift.
+func (a *applyCtx) ensureTPGAttrs(iqn string, tpg TPG) error {
+	var written []string
+	defer func() { a.tpgDrift(iqn, tpg, written) }()
+	for _, k := range tpgAttrOrder(tpg) {
+		p := append(tpgPath(iqn, tpg.Tag), "attrib", k)
+		cur, err := a.fs.ReadAttr(p...)
+		if os.IsNotExist(err) || (err == nil && cur == tpg.Attributes[k]) {
+			continue
+		}
+		if err != nil {
+			return errf(KindConfigfs, "apply", tpgID(iqn, tpg.Tag)+" attrib/"+k, err)
+		}
+		if err := a.fs.WriteAttr(tpg.Attributes[k], p...); err != nil {
+			return errf(KindKernelRejected, "apply", tpgID(iqn, tpg.Tag)+" attrib/"+k, err)
+		}
+		written = append(written, k)
+	}
+	return nil
+}
+
+// tpgAttrOrder lists tpg's attributes in the order to write them, with
+// cache_dynamic_acls last: the kernel ignores a 0 while generate_node_acls is 1,
+// and sets it to 1 when generate_node_acls is.
+func tpgAttrOrder(tpg TPG) []string {
+	keys := sortedKeys(tpg.Attributes)
+	if i := slices.Index(keys, "cache_dynamic_acls"); i >= 0 {
+		keys = append(slices.Delete(keys, i, i+1), "cache_dynamic_acls")
+	}
+	return keys
+}
+
+// tpgDrift records each of tpg's attributes whose live value is not known to be
+// the one asked for, and notes a change for those written that have it. A write
+// that succeeds proves nothing: the kernel can accept a value and keep the old
+// one (linux v6.6 drivers/target/iscsi/iscsi_target_tpg.c,
+// iscsit_ta_cache_dynamic_acls).
+func (a *applyCtx) tpgDrift(iqn string, tpg TPG, written []string) {
+	for _, k := range tpgAttrOrder(tpg) {
+		d := AttrDrift{Target: iqn, TPG: tpg.Tag, Attr: k, Desired: tpg.Attributes[k]}
+		d.Live, d.Err = a.fs.ReadAttr(append(tpgPath(iqn, tpg.Tag), "attrib", k)...)
+		if d.Err != nil || d.Live != d.Desired {
+			a.drift = append(a.drift, d)
+		} else if slices.Contains(written, k) {
+			a.note(tpgID(iqn, tpg.Tag) + " attrib/" + k + "=" + d.Live)
 		}
 	}
+}
 
-	// enable flag last.
+func (a *applyCtx) ensureEnable(iqn string, tpg TPG) error {
+	id := tpgID(iqn, tpg.Tag)
 	want := "0"
 	if tpg.Enable {
 		want = "1"
@@ -135,12 +163,27 @@ func (a *applyCtx) ensureTPG(iqn string, tpg TPG) error {
 	return nil
 }
 
+// portalName finds the np/ entry for p, or "" if there is none. The kernel keeps
+// the spelling given to mkdir, so another tool's entry may not be canonical.
+func (a *applyCtx) portalName(iqn string, tag int, p Portal) (string, error) {
+	names, err := a.fs.ReadDir(append(tpgPath(iqn, tag), "np")...)
+	if err != nil {
+		return "", err
+	}
+	for _, name := range names {
+		if live, ok := ParsePortal(name); ok && live.key() == p.key() {
+			return name, nil
+		}
+	}
+	return "", nil
+}
+
 // ensurePortal creates np/<ip>:<port> if absent.
 func (a *applyCtx) ensurePortal(iqn string, tag int, p Portal) error {
 	id := "portal/" + iqn + "/" + p.String()
-	if ok, err := a.fs.Exists(portalPath(iqn, tag, p)...); err != nil {
+	if name, err := a.portalName(iqn, tag, p); err != nil {
 		return errf(KindConfigfs, "apply", id, err)
-	} else if ok {
+	} else if name != "" {
 		return nil
 	}
 	if err := a.fs.Mkdir(portalPath(iqn, tag, p)...); err != nil {
@@ -150,13 +193,42 @@ func (a *applyCtx) ensurePortal(iqn string, tag int, p Portal) error {
 	return nil
 }
 
-// ensureLUN creates lun/lun_<index> and symlinks it to its backstore.
+// hasLUN reports whether a LUN of cfg exports b.
+func (cfg Config) hasLUN(b Backstore) bool {
+	for _, t := range cfg.Targets {
+		for _, g := range t.TPGs {
+			if slices.ContainsFunc(g.LUNs, func(l LUN) bool { return l.Backstore == b.Name }) {
+				return true
+			}
+		}
+	}
+	return false
+}
+
+// ensureLUN creates lun/lun_<index> and symlinks it to its backstore. It holds the
+// backstore instead if a host could write to it, through this TPG, before its
+// saved reservation is back.
 func (a *applyCtx) ensureLUN(iqn string, tag int, l LUN) error {
+	if a.isHeld(l.Backstore) {
+		return nil
+	}
 	id := "lun/" + iqn + "/lun_" + itoa(l.Index)
-	bs, ok := a.backstoreByName(l.Backstore)
+	bs, ok := a.ready[l.Backstore]
 	if !ok {
 		return errf(KindDependency, "apply", id,
 			wrapf("references unknown backstore %q", l.Backstore))
+	}
+	if len(a.staged[bs.Name]) > 0 {
+		if admits, err := a.admitsWriters(iqn, tag); err != nil {
+			return err
+		} else if admits {
+			if err := a.takeDown(bs); err != nil {
+				return err
+			}
+			a.hold(bs, false, fmt.Sprintf("generate_node_acls would let any initiator write to it through "+
+				"%s tpgt_%d first", iqn, tag))
+			return nil
+		}
 	}
 	want := a.fs.Path(bs.objPath()...)
 
@@ -171,27 +243,11 @@ func (a *applyCtx) ensureLUN(iqn string, tag int, l LUN) error {
 			return nil // present and correctly wired
 		}
 		if cur != "" {
-			// Conflict: this LUN index is wired to a DIFFERENT backstore.
-			// Re-point IN PLACE — unlink the old backstore symlink and link
-			// the new one inside the existing lun_<index> dir. Do NOT rmdir
-			// the LUN: incoming mapped-LUN references (acls/.../lun_N -> this
-			// LUN) hold a configfs refcount on it, so rmdir would EBUSY-wedge
-			// the reconcile. Unlink+relink works even while the LUN is
-			// exported/mapped (kernel-verified) and keeps the reconcile
-			// converging.
-			//
-			// CAVEAT (kernel-verified): if an initiator is actively logged in
-			// and using this LUN, swapping the backing store underneath it is
-			// disruptive to that initiator — the live SCSI device sees errors
-			// (LBA out of range, a capacity change) and reads garbage until it
-			// re-logs in. Storage is being swapped under a live device; that
-			// is inherent, not a bug here. The appliance never triggers this
-			// (its TPG LUN index is bound 1:1 and stably to a volume's
-			// backstore — see exportIndex/backstoreName — so a mapped LUN's
-			// backstore is never changed in place; unmap+remap creates a fresh
-			// LUN instead). Only lish or a hand-crafted lio.Config can reach
-			// this path, i.e. by deliberately reusing a LUN index for a
-			// different backstore.
+			// The index is linked to another backstore. Relink it in place:
+			// rmdir would fail with EBUSY while mapped LUNs link to it, but
+			// unlinking works even while it is mapped (MEASURED). An initiator
+			// that is using the LUN gets another device under it, with I/O
+			// errors and a new capacity.
 			if err := a.unlinkAll(lunPath(iqn, tag, l.Index)); err != nil {
 				return errf(KindKernelRejected, "apply", id, err)
 			}
@@ -242,13 +298,20 @@ func (a *applyCtx) ensureMappedLUN(iqn string, tag int, initiator string, m Mapp
 			return errf(KindConfigfs, "apply", id, err)
 		}
 		if cur == want {
-			return a.ensureWriteProtect(iqn, tag, initiator, m, id)
+			// Unlinking a TPG LUN's backstore revokes every mapping of it, and
+			// linking another does not restore them. write_protect then reads
+			// empty, and only a new link grants access again.
+			wp, err := a.fs.ReadAttr(append(mappedLunPath(iqn, tag, initiator, m.Index), "write_protect")...)
+			if err != nil {
+				return errf(KindConfigfs, "apply", id+" write_protect", err)
+			}
+			if wp != "" {
+				return a.ensureWriteProtect(iqn, tag, initiator, m, id)
+			}
 		}
 		if cur != "" {
-			// Conflict: this mapped LUN index points at a different TPG LUN.
-			// Re-point IN PLACE (unlink old symlink, link new one in the
-			// existing dir), consistent with ensureLUN and least disruptive
-			// to the initiator's view.
+			// It links to another TPG LUN, or grants no access. Relink it in
+			// place, like ensureLUN.
 			if err := a.unlinkAll(mappedLunPath(iqn, tag, initiator, m.Index)); err != nil {
 				return errf(KindKernelRejected, "apply", id, err)
 			}
@@ -259,12 +322,43 @@ func (a *applyCtx) ensureMappedLUN(iqn string, tag int, initiator string, m Mapp
 		return errf(classifyCreate(err, KindKernelRejected), "apply", id, err)
 	}
 
-	link := append(mappedLunPath(iqn, tag, initiator, m.Index), alias())
-	if err := a.fs.Symlink(want, link...); err != nil {
+	if err := a.linkMappedLUN(iqn, tag, initiator, m); err != nil {
 		return errf(KindKernelRejected, "apply", id, err)
 	}
 	a.note("created " + id + " -> lun_" + itoa(m.TPGLUN))
 	return a.ensureWriteProtect(iqn, tag, initiator, m, id)
+}
+
+// linkMappedLUN links a mapped LUN to its TPG LUN, which is what grants access.
+//
+// The kernel takes the new grant's access mode from an existing dynamic mapping
+// or else from the TPG's prod_mode_write_protect, and reads the latter only
+// here (linux v6.6 drivers/target/target_core_fabric_configfs.c,
+// target_fabric_mappedlun_link). A read-only mapping sets both first, so that
+// it is never writable.
+func (a *applyCtx) linkMappedLUN(iqn string, tag int, initiator string, m MappedLUN) error {
+	dir := mappedLunPath(iqn, tag, initiator, m.Index)
+	link := func() error {
+		return a.fs.Symlink(a.fs.Path(lunPath(iqn, tag, m.TPGLUN)...), append(slices.Clone(dir), alias())...)
+	}
+	if !m.WriteProtect {
+		return link()
+	}
+	if err := a.fs.WriteAttr("1", append(slices.Clone(dir), "write_protect")...); err != nil {
+		return err
+	}
+	mode := append(tpgPath(iqn, tag), "attrib", "prod_mode_write_protect")
+	prev, err := a.fs.ReadAttr(mode...)
+	if err != nil {
+		return err
+	}
+	if prev == "1" {
+		return link()
+	}
+	if err := a.fs.WriteAttr("1", mode...); err != nil {
+		return err
+	}
+	return errors.Join(link(), a.fs.WriteAttr(prev, mode...))
 }
 
 func (a *applyCtx) ensureWriteProtect(iqn string, tag int, initiator string, m MappedLUN, id string) error {
@@ -286,9 +380,8 @@ func (a *applyCtx) ensureWriteProtect(iqn string, tag int, initiator string, m M
 	return nil
 }
 
-// removeTarget tears an iSCSI target down in reverse dependency order,
-// as configfs requires (a directory can only be rmdir'd once its
-// user-created children — symlinks, LUNs, portals, ACLs — are gone).
+// removeTarget removes a target and all that is in it, children first, as
+// configfs requires.
 func (a *applyCtx) removeTarget(iqn string) error {
 	id := "target/" + iqn
 	if ok, err := a.fs.Exists(targetPath(iqn)...); err != nil {
@@ -316,10 +409,8 @@ func (a *applyCtx) removeTarget(iqn string) error {
 	return nil
 }
 
-// unlinkAll removes every symlink child of a LUN/mapped-LUN directory.
-// A missing directory is not an error (nothing to unlink); any real
-// removal failure propagates so callers do not mistake a stuck unlink
-// for success.
+// unlinkAll removes every symlink in a LUN's or mapped LUN's directory, if it
+// exists.
 func (a *applyCtx) unlinkAll(dirParts []string) error {
 	links, err := a.fs.ListSymlinks(dirParts...)
 	if err != nil {
@@ -329,8 +420,6 @@ func (a *applyCtx) unlinkAll(dirParts []string) error {
 		return err
 	}
 	for _, l := range links {
-		// Unlink, not Rmdir: these are symlinks, and removing one unmaps a
-		// LUN's backstore rather than destroying an object.
 		if err := a.fs.Unlink(append(append([]string{}, dirParts...), l)...); err != nil {
 			return err
 		}
@@ -379,31 +468,13 @@ func discoverTargets(fs *configfs.FS) ([]Target, error) {
 	return out, nil
 }
 
-// discoveredTPGAttrs are the TPG attrib/* keys Discover reads back so
-// save/restore round-trips them.
+// discoveredTPGAttrs are the TPG attributes that Discover reads, so that a
+// saved config restores them.
 //
-// This is the COMPLETE set the kernel exposes, not a selection, and that is
-// the point. It used to hold three keys while lish would set ANY key the user
-// named, so anything outside those three was written to the kernel and never
-// read back -- present until the next reboot, then silently gone. A
-// configuration that disappears on restart is worse than one that is refused,
-// because nothing reports it. The gap was self-demonstrating: lio/live_test.go
-// sets cache_dynamic_acls, which was one of the lost ones.
-//
-// MEASURED on Azure Linux 3.0, kernel 6.6.144.1-1.azl3, by enumerating
-// iscsi/<iqn>/tpgt_N/attrib/ on a freshly created TPG. All thirteen are mode
-// 0644, and each was written to a different value successfully with the TPG
-// both DISABLED and ENABLED -- so widening this list cannot reintroduce the
-// failure that adding optimal_sectors to the backstore set caused, where a
-// managed attribute the kernel refused to change made startup replay
-// crash-loop. Both states matter because ensureTPG writes attributes before
-// the enable flag on create, but a reconcile of a running TPG writes them
-// while it is enabled.
-//
-// Kept as an explicit list rather than "read every attrib/*": the set is a
-// property of the kernel, so discovering it dynamically would silently change
-// what this appliance manages when the kernel gains a key, and a value read
-// from a newer kernel would then be written back to an older one.
+// They are all that the kernel has: MEASURED on Azure Linux 3.0, kernel
+// 6.6.144.1, where each can also be written while the TPG is enabled or
+// disabled. The list is explicit so that an attribute of a newer kernel doesn't
+// become managed by itself, and then get written to an older one.
 var discoveredTPGAttrs = []string{
 	"authentication",
 	"cache_dynamic_acls",
@@ -499,20 +570,24 @@ func discoverTPG(fs *configfs.FS, iqn string, tag int) (TPG, error) {
 				continue
 			}
 			m := MappedLUN{Index: idx}
-			// An unreadable mapped-LUN link must not default to TPGLUN 0:
-			// Sync would then re-point this initiator's mapping at LUN 0.
 			_, target, err := fs.FindSymlink(mappedLunPath(iqn, tag, aclName, idx)...)
 			if err != nil {
 				return TPG{}, errf(KindConfigfs, "discover", "acls/"+aclName+" lun_"+itoa(idx), err)
 			}
-			if target != "" {
-				m.TPGLUN = lunIndexFromPath(target)
+			// An unlinked mapped LUN grants nothing. Reporting it as TPG LUN 0
+			// would make a restore grant access to that disk.
+			if m.TPGLUN, ok = parseLUN(lastPathSegment(target)); !ok {
+				continue
 			}
 			wp, err := fs.ReadAttr(append(mappedLunPath(iqn, tag, aclName, idx), "write_protect")...)
 			if err != nil && !os.IsNotExist(err) {
 				return TPG{}, errf(KindConfigfs, "discover", "acls/"+aclName+" write_protect", err)
 			}
-			m.WriteProtect = wp == "1"
+			if err == nil && wp == "" {
+				continue // linked, but the kernel holds no access entry for it
+			}
+			// An absent attribute does not show that writing is allowed.
+			m.WriteProtect = wp != "0"
 			acl.MappedLUNs = append(acl.MappedLUNs, m)
 		}
 		tpg.ACLs = append(tpg.ACLs, acl)
@@ -520,24 +595,9 @@ func discoverTPG(fs *configfs.FS, iqn string, tag int) (TPG, error) {
 	return tpg, nil
 }
 
-// portalApplyOrder returns portals with the unspecified addresses first.
-//
-// The kernel will accept "0.0.0.0:3260" alongside "[fd00::1]:3260" only if the
-// wildcard is added FIRST; the other order is refused (see wildcardPrecludes
-// for the mechanism and the measurements). Applying in the order the operator
-// happened to write them therefore made the SAME desired state succeed or fail
-// on the spelling of a comma-separated flag:
-//
-//	-portals 0.0.0.0:3260,[fd00::1]:3260   worked
-//	-portals [fd00::1]:3260,0.0.0.0:3260   failed, and crash-looped the daemon
-//
-// Sorting makes the outcome a property of the SET rather than of its notation.
-// It returns a new slice: the caller's Config is the desired state and reusing
-// it as scratch space is how a reconciler starts disagreeing with itself.
-//
-// Note this is a total order, not a stable partition: two wildcards cannot
-// coexist on one port anyway (Validate rejects duplicates), so the only thing
-// that matters is that every unspecified address precedes every specific one.
+// portalApplyOrder returns portals with the wildcards first. The kernel takes
+// 0.0.0.0:3260 beside [fd00::1]:3260 only if it is added first: see
+// wildcardPrecludes.
 func portalApplyOrder(portals []Portal) []Portal {
 	if len(portals) < 2 {
 		return portals
@@ -545,13 +605,10 @@ func portalApplyOrder(portals []Portal) []Portal {
 	out := make([]Portal, len(portals))
 	copy(out, portals)
 	slices.SortStableFunc(out, func(a, b Portal) int {
-		// Wildcards first: a wildcard cannot bind after a specific address on
-		// the same port. Only that one relation matters, so everything else
-		// compares equal and the stable sort preserves the caller's order.
 		switch {
-		case a.IP.IsUnspecified() && !b.IP.IsUnspecified():
+		case a.wildcard() && !b.wildcard():
 			return -1
-		case !a.IP.IsUnspecified() && b.IP.IsUnspecified():
+		case !a.wildcard() && b.wildcard():
 			return 1
 		}
 		return 0
@@ -559,9 +616,6 @@ func portalApplyOrder(portals []Portal) []Portal {
 	return out
 }
 
-// DiscoveredTPGAttrs returns the TPG attributes this appliance reads back, and
-// therefore the ones that survive a save/restore.
-//
-// Exported so a caller setting an attribute can tell the operator when it will
-// NOT survive a reboot. A copy, so a caller cannot narrow what is managed.
+// DiscoveredTPGAttrs returns a copy of the names of the TPG attributes that
+// Discover reads. Any other that is set is not in a saved config.
 func DiscoveredTPGAttrs() []string { return slices.Clone(discoveredTPGAttrs) }
