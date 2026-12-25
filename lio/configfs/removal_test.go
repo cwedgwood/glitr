@@ -8,19 +8,8 @@ import (
 	"testing"
 )
 
-// configfs has two removal operations that mean different things: rmdir on an
-// object directory DESTROYS a kernel object, while unlink on a symlink UNMAPS
-// something -- removing a LUN's backstore link detaches storage from a live
-// initiator.
-//
-// Both used to go through one function built on os.Remove, which tries unlink
-// and falls back to rmdir, so it performed whichever the path allowed and
-// reported success either way. unlinkAll genuinely relied on that fallback to
-// remove symlinks through a function called Rmdir, so the conflation was real
-// rather than theoretical.
-//
-// These tests pin that each now refuses the other's argument, which is what
-// turns a future mix-up into an error instead of an unmapped LUN.
+// Rmdir and Unlink each refuse what the other removes, so that a mix-up is an error
+// and not an unmapped LUN.
 
 func TestRmdirRefusesASymlink(t *testing.T) {
 	root := t.TempDir()
@@ -68,7 +57,6 @@ func TestUnlinkRefusesADirectory(t *testing.T) {
 	}
 }
 
-// Each must still do its own job, or the split would have broken teardown.
 func TestRmdirAndUnlinkDoTheirOwnJob(t *testing.T) {
 	root := t.TempDir()
 	fs := New(root)
@@ -86,8 +74,6 @@ func TestRmdirAndUnlinkDoTheirOwnJob(t *testing.T) {
 	}
 }
 
-// Teardown is idempotent and re-runnable, so "already gone" is success for
-// both -- a reconcile that crashed halfway must be able to finish.
 func TestRemovalOfSomethingAlreadyGoneIsNotAnError(t *testing.T) {
 	fs := New(t.TempDir())
 	if err := fs.Rmdir("never-existed"); err != nil {
@@ -98,8 +84,6 @@ func TestRemovalOfSomethingAlreadyGoneIsNotAnError(t *testing.T) {
 	}
 }
 
-// A non-empty object directory must NOT be removed: configfs requires children
-// to go first, and silently succeeding would hide a teardown-order bug.
 func TestRmdirRefusesANonEmptyDirectory(t *testing.T) {
 	root := t.TempDir()
 	fs := New(root)
