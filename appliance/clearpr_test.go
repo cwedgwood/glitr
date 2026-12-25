@@ -4,7 +4,9 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"io"
 	"io/fs"
+	"log/slog"
 	"net/http"
 	"os"
 	"path/filepath"
@@ -665,43 +667,37 @@ func TestFenceStateIsSeparateFromFullVerification(t *testing.T) {
 	}
 }
 
-// TestClearPublishesInProgressWhileRunning: the previous version of this test
-// called setClearing ITSELF and then asserted HealthSnapshot saw it, so it was
-// a property of the test. Deleting the publish from ClearReservation left it
-// green -- MEASURED. This drives the real operation instead.
+// healthDuring is a log handler that reads /health's view at every event an
+// operation emits, which is how a test sees state that exists only while the
+// operation runs without racing it from another goroutine.
+type healthDuring struct {
+	slog.Handler
+	c    *Coordinator
+	seen *[]string
+}
+
+func (h healthDuring) Handle(context.Context, slog.Record) error {
+	// Some events are logged with healthMu held; HealthSnapshot would deadlock.
+	if h.c.healthMu.TryLock() {
+		h.c.healthMu.Unlock()
+		*h.seen = append(*h.seen, h.c.HealthSnapshot().ClearInProgress)
+	}
+	return nil
+}
+
+// TestClearPublishesInProgressWhileRunning: while a clear runs, the object is
+// absent from the kernel but still mapped in the db, so /health must say so.
 func TestClearPublishesInProgressWhileRunning(t *testing.T) {
 	c, v, root := stageHolderAt(t, "")
 	c.cfg.DBRoot = t.TempDir()
 	stageConfigfsSkeleton(t, c, root)
 
-	seen := make(chan string, 64)
-	stop := make(chan struct{})
-	go func() {
-		for {
-			select {
-			case <-stop:
-				return
-			default:
-				if s := c.HealthSnapshot().ClearInProgress; s != "" {
-					seen <- s
-					return
-				}
-			}
-		}
-	}()
+	var seen []string
+	c.log = slog.New(healthDuring{slog.NewTextHandler(io.Discard, nil), c, &seen})
 	_, _ = c.ClearReservation(context.Background(), KindVolume, v.Name, v.Name)
-	close(stop)
 
-	select {
-	case got := <-seen:
-		if got != v.Name {
-			t.Errorf("reported %q in progress, want %q", got, v.Name)
-		}
-	default:
-		t.Error("a reader that does not hold c.mu never saw the clear in flight; " +
-			"for its duration the object is absent from the kernel while the db " +
-			"still maps it, so /health would report a clean bill for a volume " +
-			"its initiators cannot see")
+	if !slices.Contains(seen, v.Name) {
+		t.Errorf("no event during the clear saw %q in progress; saw %q", v.Name, seen)
 	}
 	if got := c.HealthSnapshot().ClearInProgress; got != "" {
 		t.Errorf("still reported in progress after returning: %q", got)
