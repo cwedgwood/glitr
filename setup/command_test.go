@@ -1,38 +1,82 @@
 package setup
 
-import "testing"
+import (
+	"os"
+	"path/filepath"
+	"strings"
+	"testing"
+)
 
-// TestCommandForcesCLocale: the appliance must not inherit the operator's
-// language for anything it execs. unitActive compares systemctl's output to
-// the literal "active", and setup's failures quote a tool's own diagnostic --
-// both would vary by host otherwise.
-//
-// LANGUAGE is the subtle half: it is a gettext extension that OVERRIDES
-// LC_ALL for message translation, so clearing LC_ALL alone leaves a host with
-// LANGUAGE exported still translating.
-func TestCommandForcesCLocale(t *testing.T) {
+// TestRun: output that setup reads must not be translated, and a failure must
+// show all that the tool said.
+func TestRun(t *testing.T) {
 	t.Setenv("LC_ALL", "fr_FR.UTF-8")
-	t.Setenv("LANG", "fr_FR.UTF-8")
 	t.Setenv("LANGUAGE", "fr")
-
-	out, err := command("sh", "-c", "printf '%s|%s' \"$LC_ALL\" \"$LANGUAGE\"").Output()
-	if err != nil {
-		t.Fatal(err)
+	t.Setenv("GLITR_SETUP_PROBE", "kept")
+	out, err := run("sh", "-c", `echo "$LC_ALL|$LANGUAGE|$GLITR_SETUP_PROBE"; echo noise >&2`)
+	if err != nil || out != "C||kept\n" {
+		t.Errorf("got %q, %v", out, err)
 	}
-	if got, want := string(out), "C|"; got != want {
-		t.Errorf("command ran with LC_ALL|LANGUAGE = %q, want %q", got, want)
+	_, err = run("sh", "-c", "echo one; echo two >&2; exit 3")
+	if err == nil || !strings.Contains(err.Error(), "exit status 3: one\ntwo") {
+		t.Errorf("got %v", err)
 	}
 }
 
-// TestCommandKeepsTheRestOfTheEnvironment: pinning the locale must not discard
-// PATH, or every tool lookup in setup breaks.
-func TestCommandKeepsTheRestOfTheEnvironment(t *testing.T) {
-	t.Setenv("GLITR_SETUP_PROBE", "kept")
-	out, err := command("sh", "-c", "printf '%s' \"$GLITR_SETUP_PROBE\"").Output()
-	if err != nil {
+// fakeSystemctl puts a systemctl on PATH that runs script.
+func fakeSystemctl(t *testing.T, script string) {
+	t.Helper()
+	dir := t.TempDir()
+	if err := os.WriteFile(filepath.Join(dir, "systemctl"), []byte("#!/bin/sh\n"+script), 0o755); err != nil {
 		t.Fatal(err)
 	}
-	if string(out) != "kept" {
-		t.Errorf("command must inherit the ambient environment, got %q", out)
+	t.Setenv("PATH", dir+":"+os.Getenv("PATH"))
+}
+
+// TestSetupRefusesAConflict: starting applianced stops a running unit, which
+// clears its exports. One that starts at boot competes with applianced then;
+// targetcli's are masked for that.
+func TestSetupRefusesAConflict(t *testing.T) {
+	const lish, target = "lish.service", "target.service"
+	for _, tc := range []struct {
+		unit, script string
+		refuse       string
+	}{
+		{lish, "echo ActiveState=inactive; echo UnitFileState=", ""}, // not installed
+		{lish, "echo ActiveState=failed; echo UnitFileState=disabled", ""},
+		{lish, "echo ActiveState=inactive; echo UnitFileState=enabled", "disable lish.service"},
+		{lish, "echo ActiveState=inactive; echo UnitFileState=enabled-runtime", "disable lish.service"},
+		{lish, "echo ActiveState=active; echo UnitFileState=disabled", "disable --now lish.service"},
+		{target, "echo ActiveState=inactive; echo UnitFileState=enabled", ""},
+		{target, "echo ActiveState=active; echo UnitFileState=enabled", "disable --now target.service"},
+		{target, "echo ActiveState=activating; echo UnitFileState=enabled", "disable --now target.service"},
+		{target, "echo ActiveState=deactivating; echo UnitFileState=enabled", "disable --now target.service"},
+		{"rtslib-fb-targetctl.service", "echo ActiveState=active", "disable --now rtslib-fb-targetctl.service"},
+		{target, "exit 1", "cannot tell"},
+		{target, "echo ActiveState=inactive; exit 1", "cannot tell"},
+		{target, "true", "cannot tell"},
+	} {
+		fakeSystemctl(t, "case \"$3\" in\n"+tc.unit+") "+tc.script+";;\n*) echo ActiveState=inactive;;\nesac\n")
+		err := refuseConflicts()
+		if (err != nil) != (tc.refuse != "") || err != nil && !strings.Contains(err.Error(), tc.refuse) {
+			t.Errorf("%s, %s: %v, want %q", tc.unit, tc.script, err, tc.refuse)
+		}
+	}
+}
+
+// TestSetupLooksAgainAfterMasking: masking doesn't stop a unit that started since
+// the first look.
+func TestSetupLooksAgainAfterMasking(t *testing.T) {
+	log := filepath.Join(t.TempDir(), "masked")
+	fakeSystemctl(t, "case \"$1\" in\nmask) echo \"$*\" >'"+log+"';;\n"+
+		"*) if [ -e '"+log+"' ]; then echo ActiveState=active; else echo ActiveState=inactive; fi;;\nesac\n")
+	if err := refuseConflicts(); err != nil {
+		t.Errorf("nothing active yet: %v", err)
+	}
+	if err := maskTargetcli(); err == nil {
+		t.Error("went on with a unit that started before it was masked")
+	}
+	if masked, err := os.ReadFile(log); err != nil || string(masked) != "mask target.service rtslib-fb-targetctl.service\n" {
+		t.Errorf("ran %q, %v; lish.service is the operator's", masked, err)
 	}
 }
