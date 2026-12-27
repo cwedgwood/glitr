@@ -1,6 +1,7 @@
 package appliance
 
 import (
+	"cmp"
 	"context"
 	"slices"
 	"time"
@@ -47,6 +48,10 @@ type Health struct {
 	// Missing and Truncated name the objects no host is given because their
 	// backing file is gone, or shorter than recorded.
 	Missing, Truncated []string
+	// Unavailable has the objects that the last five name, and says which they
+	// are: a volume and a snapshot can have the same name. An object is in it once
+	// for each reason.
+	Unavailable []UnavailableObject
 
 	// Drift names attributes the kernel did not take; see lio.Report.Drift. It
 	// makes the backstores again at the next boot, and then takes the ones it
@@ -60,6 +65,17 @@ type Health struct {
 	// PortalFlagIgnored and IQNFlagIgnored say that a flag disagrees with the
 	// database, which wins.
 	PortalFlagIgnored, IQNFlagIgnored string
+}
+
+// UnavailableObject is an object that no host is given for now.
+type UnavailableObject struct {
+	Kind Kind   `json:"kind"`
+	UUID string `json:"uuid"`
+	Name string `json:"name"`
+	// Condition is the key on /health that names it too, such as "pr_held".
+	Condition string `json:"condition"`
+	// Detail says why, if the condition alone doesn't.
+	Detail string `json:"detail,omitempty"`
 }
 
 // condition is something standing that /health reports under key.
@@ -80,21 +96,30 @@ func (d condition) value() any {
 	return d.list
 }
 
+// The keys of the conditions that say which objects no host is given.
+const (
+	keyClearing  = "clear_in_progress"
+	keyHeld      = "pr_held"
+	keyMissing   = "storage_missing"
+	keyTruncated = "storage_truncated"
+	keyWithheld  = "withheld_after_failed_clear"
+)
+
 // conditions returns every condition there can be, by key.
 func (h Health) conditions() []condition {
 	return []condition{
 		{key: "attribute_drift", list: h.Drift},
-		{key: "clear_in_progress", warns: true, text: h.ClearInProgress},
+		{key: keyClearing, warns: true, text: h.ClearInProgress},
 		{key: "db_backup_failing", text: h.BackupErr},
 		{key: "iqn_flag_ignored", text: h.IQNFlagIgnored},
 		{key: "portal_flag_ignored", text: h.PortalFlagIgnored},
-		{key: "pr_held", warns: true, list: h.PRHeld},
+		{key: keyHeld, warns: true, list: h.PRHeld},
 		{key: "pr_stranded", warns: true, list: h.PRStranded},
 		{key: "pr_unbound", warns: true, list: h.PRUnbound},
 		{key: "quarantined_volume_dirs", list: h.Quarantined},
-		{key: "storage_missing", warns: true, list: h.Missing},
-		{key: "storage_truncated", warns: true, list: h.Truncated},
-		{key: "withheld_after_failed_clear", warns: true, list: h.Withheld},
+		{key: keyMissing, warns: true, list: h.Missing},
+		{key: keyTruncated, warns: true, list: h.Truncated},
+		{key: keyWithheld, warns: true, list: h.Withheld},
 	}
 }
 
@@ -135,6 +160,7 @@ func (c *Coordinator) HealthSnapshot() Health {
 		&h.Missing, &h.Truncated, &h.Drift, &h.Quarantined} {
 		*l = slices.Clone(*l)
 	}
+	h.Unavailable = slices.Clone(h.Unavailable)
 	return h
 }
 
@@ -149,27 +175,39 @@ func (c *Coordinator) publish(ctx context.Context, change func(*Health)) {
 	}
 	h.Degraded, h.Detail = c.lastReconcileErr != nil, errText(c.lastReconcileErr)
 	h.Missing, h.Truncated, h.Withheld, h.PRHeld, h.ClearInProgress = nil, nil, nil, nil, ""
+	h.Unavailable = nil
 	for _, o := range c.st.Objects {
+		unavailable := func(condition, detail string) {
+			h.Unavailable = append(h.Unavailable, UnavailableObject{o.Kind, o.UUID, o.Name, condition, detail})
+		}
 		switch o.State {
 		case stateMissing:
 			h.Missing = append(h.Missing, o.Name)
+			unavailable(keyMissing, "")
 		case stateTruncated:
 			h.Truncated = append(h.Truncated, o.Name)
+			unavailable(keyTruncated, "")
 		}
 		hold := c.holds[o.UUID]
 		switch hold.clear {
 		case clearFailed:
 			h.Withheld = append(h.Withheld, o.Name)
+			unavailable(keyWithheld, "")
 		case clearRemoving, clearRebuilding:
 			h.ClearInProgress = o.Name
+			unavailable(keyClearing, "")
 		}
 		if hold.why != nil {
 			h.PRHeld = append(h.PRHeld, o.Name+": "+hold.why.String())
+			unavailable(keyHeld, hold.why.String())
 		}
 	}
 	for _, l := range [][]string{h.Missing, h.Truncated, h.Withheld, h.PRHeld} {
 		slices.Sort(l)
 	}
+	slices.SortFunc(h.Unavailable, func(a, b UnavailableObject) int {
+		return cmp.Or(cmp.Compare(a.Name, b.Name), cmp.Compare(a.Kind, b.Kind), cmp.Compare(a.Condition, b.Condition))
+	})
 	if c.store != nil {
 		h.Quarantined = c.store.Quarantined()
 	}

@@ -139,6 +139,13 @@ only the status code:
 | `warning` | 200 | serving, but something needs attention: **a saved reservation is not in effect, or one in effect was not saved and a restart would lose it, or the check could not tell which** (`pr_unbound`; the text says which), its holder cannot release it (`pr_stranded`), a volume is held offline over its reservation (`pr_held`; see [below](#a-volume-can-be-held-offline-over-its-reservation)), a volume is out of the kernel because a clear is running (`clear_in_progress`) or failed (`withheld_after_failed_clear`), or its backing file is gone (`storage_missing`) or shorter than recorded (`storage_truncated`) |
 | `degraded` | 503 | the last attempt to make the kernel match the database failed; see `error` |
 
+The fields that name an object which no host is given for now (`pr_held`,
+`clear_in_progress`, `withheld_after_failed_clear`, `storage_missing` and
+`storage_truncated`) have only its name, and a volume and a snapshot can share one.
+`unavailable` has the same objects with `kind`, `uuid`, `name`, the `condition` that
+names it, and for `pr_held` a `detail`. **A program should look for the uuid
+there.**
+
 `ok` is not an all-clear. Some conditions are reported without changing the
 status, so look for their fields too: `attribute_drift` (the live device or
 target differs from what was asked for), `db_backup_failing`, and

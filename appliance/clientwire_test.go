@@ -14,6 +14,7 @@ import (
 	"testing"
 
 	"github.com/cwedgwood/glitr/applianceclient"
+	"github.com/cwedgwood/glitr/lio"
 )
 
 // The published client, driven against the REAL handler.
@@ -480,5 +481,59 @@ func TestObjectsHeldBackAtStartupAreAHealthWarning(t *testing.T) {
 	check(healthOK, nil, nil)
 	if got := e.find(t, eventHealthChanged); len(got) != 2 {
 		t.Errorf("got %d health events, want one for each delete:\n%s", len(got), e.buf.String())
+	}
+}
+
+// TestHealthSaysWhichObjectIsUnavailable: a volume and a snapshot can have the same
+// name, and a client that asks before it uses one has to know which is meant.
+func TestHealthSaysWhichObjectIsUnavailable(t *testing.T) {
+	c := bareCoordinator(t)
+	c.st.Objects = []*Object{
+		{UUID: "v1", Name: "same", Kind: KindVolume, State: stateReady},
+		{UUID: "s1", Name: "same", Kind: KindSnapshot, State: stateReady},
+		{UUID: "v2", Name: "gone", Kind: KindVolume, State: stateMissing},
+		{UUID: "s2", Name: "gone", Kind: KindSnapshot, State: stateTruncated},
+	}
+	srv := httptest.NewServer(Handler(c))
+	defer srv.Close()
+	cl, err := applianceclient.New(srv.URL)
+	if err != nil {
+		t.Fatal(err)
+	}
+	type un = applianceclient.UnavailableObject
+	files := []un{
+		{Kind: "snapshot", UUID: "s2", Name: "gone", Condition: "storage_truncated"},
+		{Kind: "volume", UUID: "v2", Name: "gone", Condition: "storage_missing"},
+	}
+	why := &lio.HeldBackstore{Name: "x", Reason: "its holder is gone"}
+	for name, tc := range map[string]struct {
+		holds map[string]hold
+		want  []un
+	}{
+		"none": {nil, nil},
+		"held": {map[string]hold{"s1": {why: why}},
+			[]un{{Kind: "snapshot", UUID: "s1", Name: "same", Condition: "pr_held", Detail: why.String()}}},
+		"clear failed": {map[string]hold{"v1": {clear: clearFailed}},
+			[]un{{Kind: "volume", UUID: "v1", Name: "same", Condition: "withheld_after_failed_clear"}}},
+		"both, one of them twice": {map[string]hold{"v1": {why: why}, "s1": {why: why, clear: clearRemoving}},
+			[]un{{Kind: "snapshot", UUID: "s1", Name: "same", Condition: "clear_in_progress"},
+				{Kind: "snapshot", UUID: "s1", Name: "same", Condition: "pr_held", Detail: why.String()},
+				{Kind: "volume", UUID: "v1", Name: "same", Condition: "pr_held", Detail: why.String()}}},
+	} {
+		c.holds = tc.holds
+		c.publish(context.Background(), nil)
+		h, err := cl.Health(context.Background())
+		if err != nil {
+			t.Fatal(err)
+		}
+		if want := append(slices.Clone(files), tc.want...); !slices.Equal(h.Unavailable, want) {
+			t.Errorf("%s:\ngot  %+v\nwant %+v", name, h.Unavailable, want)
+		}
+	}
+
+	c.st.Objects, c.holds = nil, nil
+	c.publish(context.Background(), nil)
+	if h, err := cl.Health(context.Background()); err != nil || h.Unavailable != nil {
+		t.Errorf("with nothing wrong: %+v, %v", h.Unavailable, err)
 	}
 }

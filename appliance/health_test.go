@@ -125,14 +125,24 @@ func TestChangingAHealthSnapshotChangesNoOther(t *testing.T) {
 		}
 	}
 	var h Health
-	eachList(&h, func(_ string, l reflect.Value) { l.Set(reflect.ValueOf([]string{"as published"})) })
+	// text is what an element says: itself, or its first field.
+	text := func(l reflect.Value) reflect.Value {
+		if e := l.Index(0); e.Kind() == reflect.Struct {
+			return e.Field(0)
+		}
+		return l.Index(0)
+	}
+	eachList(&h, func(_ string, l reflect.Value) {
+		l.Set(reflect.MakeSlice(l.Type(), 1, 1))
+		text(l).SetString("as published")
+	})
 	c.health.Store(&h)
 
 	got := c.HealthSnapshot()
-	eachList(&got, func(_ string, l reflect.Value) { l.Index(0).SetString("changed") })
+	eachList(&got, func(_ string, l reflect.Value) { text(l).SetString("changed") })
 	again := c.HealthSnapshot()
 	eachList(&again, func(name string, l reflect.Value) {
-		if s := l.Index(0).String(); s != "as published" {
+		if s := text(l).String(); s != "as published" {
 			t.Errorf("%s of the next snapshot is %q", name, s)
 		}
 	})

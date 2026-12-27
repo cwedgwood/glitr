@@ -419,13 +419,15 @@ func TestHealthDecodesEveryField(t *testing.T) {
 			"pr_unbound":["3"],"pr_stranded":["4"],"pr_checked_at":"5","pr_strand_undecided":["6"],
 			"clear_in_progress":"7","withheld_after_failed_clear":["8","9"],"pr_held":["10"],
 			"storage_missing":["11"],"storage_truncated":["12"],"db_backup_failing":"13",
-			"attribute_drift":["14"],"portal_flag_ignored":"15","iqn_flag_ignored":"16"}`)
+			"attribute_drift":["14"],"portal_flag_ignored":"15","iqn_flag_ignored":"16",
+			"unavailable":[{"kind":"17","uuid":"18","name":"19","condition":"20","detail":"21"}]}`)
 	})
 	want := Health{Status: "degraded", Error: "1", QuarantinedVolumeDirs: []string{"2"},
 		PRUnbound: []string{"3"}, PRStranded: []string{"4"}, PRCheckedAt: "5", PRStrandUndecided: []string{"6"},
 		ClearInProgress: "7", Withheld: []string{"8", "9"}, PRHeld: []string{"10"},
 		StorageMissing: []string{"11"}, StorageTruncated: []string{"12"}, DBBackupFailing: "13",
-		AttributeDrift: []string{"14"}, PortalFlagIgnored: "15", IQNFlagIgnored: "16"}
+		AttributeDrift: []string{"14"}, PortalFlagIgnored: "15", IQNFlagIgnored: "16",
+		Unavailable: []UnavailableObject{{Kind: "17", UUID: "18", Name: "19", Condition: "20", Detail: "21"}}}
 	got, err := c.Health(context.Background())
 	if err != nil {
 		t.Fatal(err)
