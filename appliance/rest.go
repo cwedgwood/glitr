@@ -28,6 +28,9 @@ func Handler(c *Coordinator) http.Handler {
 				body[d.key] = d.value()
 			}
 		}
+		if len(h.Unavailable) > 0 {
+			body["unavailable"] = h.Unavailable
+		}
 		if !h.CheckedAt.IsZero() {
 			// To the nanosecond, or two checks in one second can't be told apart.
 			body["pr_checked_at"] = h.CheckedAt.UTC().Format(time.RFC3339Nano)
@@ -39,7 +42,7 @@ func Handler(c *Coordinator) http.Handler {
 			body["error"] = h.Detail
 			code = http.StatusServiceUnavailable
 		}
-		raw, _ := json.Marshal(body) // strings and lists of them cannot fail
+		raw, _ := json.Marshal(body) // nothing in it can fail
 		raw = append(raw, '\n')
 		// Sent in full before this returns, because the access log is written
 		// next and can block. The connection is held up with it, so it is not

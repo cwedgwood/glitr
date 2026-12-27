@@ -132,6 +132,11 @@ type Health struct {
 	// because their backing file is gone, or shorter than recorded.
 	StorageMissing   []string `json:"storage_missing,omitempty"`
 	StorageTruncated []string `json:"storage_truncated,omitempty"`
+	// Unavailable has the objects that the last five name, and says which they are:
+	// a volume and a snapshot can have the same name. Look for the UUID in it. An
+	// object is in it once for each reason. Older appliances don't send it, so if it
+	// is empty and one of those five is not, only the name is known.
+	Unavailable []UnavailableObject `json:"unavailable,omitempty"`
 	// DBBackupFailing says why the database can't be backed up. Only the
 	// database says which data is which volume, so act on this before it is
 	// lost.
@@ -142,6 +147,18 @@ type Health struct {
 	// with the database, which wins.
 	PortalFlagIgnored string `json:"portal_flag_ignored,omitempty"`
 	IQNFlagIgnored    string `json:"iqn_flag_ignored,omitempty"`
+}
+
+// UnavailableObject is an object that no host is given for now.
+type UnavailableObject struct {
+	Kind Kind   `json:"kind"`
+	UUID string `json:"uuid"`
+	Name string `json:"name"`
+	// Condition is the JSON name of the Health field that names it too, such as
+	// "pr_held".
+	Condition string `json:"condition"`
+	// Detail says why, if Condition alone doesn't.
+	Detail string `json:"detail,omitempty"`
 }
 
 // Error is an HTTP failure, as opposed to a transport failure. Branch on Code, or
