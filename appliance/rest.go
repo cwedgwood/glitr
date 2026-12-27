@@ -1,7 +1,6 @@
 package appliance
 
 import (
-	"context"
 	"encoding/json"
 	"io"
 	"net/http"
@@ -13,7 +12,8 @@ import (
 	"github.com/cwedgwood/glitr/lio"
 )
 
-// Handler returns the REST API, served under [APIPrefix].
+// Handler returns the REST API, served under [APIPrefix]. Each operation gets the
+// request's own context, and stops heeding its end once it starts: see lockFor.
 func Handler(c *Coordinator) http.Handler {
 	mux := http.NewServeMux()
 	mux.HandleFunc("GET /health", func(w http.ResponseWriter, r *http.Request) {
@@ -75,7 +75,7 @@ func Handler(c *Coordinator) http.Handler {
 		// SetPortals says why an empty list is refused. ParsePortals would call
 		// it a malformed address.
 		if len(req.Portals) == 0 {
-			_, err := c.SetPortals(opCtx(r), nil)
+			_, err := c.SetPortals(r.Context(), nil)
 			respond(w, nil, http.StatusOK, err)
 			return
 		}
@@ -84,7 +84,7 @@ func Handler(c *Coordinator) http.Handler {
 			errResp(w, http.StatusBadRequest, perr.Error())
 			return
 		}
-		out, err := c.SetPortals(opCtx(r), parsed)
+		out, err := c.SetPortals(r.Context(), parsed)
 		respond(w, map[string]any{"portals": out}, http.StatusOK, err)
 	})
 
@@ -111,7 +111,7 @@ func Handler(c *Coordinator) http.Handler {
 			}
 			cr := CreateRequest{Name: req.Name, Size: req.Size, BlockSize: req.BlockSize,
 				Source: req.Source, SourceKind: srcKind}
-			o, created, err := c.Create(opCtx(r), kind, cr)
+			o, created, err := c.Create(r.Context(), kind, cr)
 			respond(w, o, createdCode(created), err)
 		})
 
@@ -131,12 +131,12 @@ func Handler(c *Coordinator) http.Handler {
 			if !readJSON(w, r, &req) {
 				return
 			}
-			o, err := c.Rename(opCtx(r), kind, r.PathValue("name"), req.Name)
+			o, err := c.Rename(r.Context(), kind, r.PathValue("name"), req.Name)
 			respond(w, o, http.StatusOK, err)
 		})
 
 		mux.HandleFunc("DELETE /"+coll+"/{name}", func(w http.ResponseWriter, r *http.Request) {
-			err := c.Delete(opCtx(r), kind, r.PathValue("name"))
+			err := c.Delete(r.Context(), kind, r.PathValue("name"))
 			respond(w, map[string]string{"deleted": r.PathValue("name")}, http.StatusOK, err)
 		})
 
@@ -147,7 +147,7 @@ func Handler(c *Coordinator) http.Handler {
 			if !readJSON(w, r, &req) {
 				return
 			}
-			rescan, err := c.Resize(opCtx(r), kind, r.PathValue("name"), req.Size)
+			rescan, err := c.Resize(r.Context(), kind, r.PathValue("name"), req.Size)
 			respond(w, map[string]bool{"rescan_required": rescan}, http.StatusOK, err)
 		})
 
@@ -162,7 +162,7 @@ func Handler(c *Coordinator) http.Handler {
 			if !readJSON(w, r, &req) {
 				return
 			}
-			out, err := c.ClearReservation(opCtx(r), kind, r.PathValue("name"), req.Confirm)
+			out, err := c.ClearReservation(r.Context(), kind, r.PathValue("name"), req.Confirm)
 			respondCleared(w, out, err)
 		})
 
@@ -178,12 +178,12 @@ func Handler(c *Coordinator) http.Handler {
 			if given {
 				lun = *req.LUN
 			}
-			info, created, err := c.Connect(opCtx(r), kind, r.PathValue("name"), req.Host, lun, given)
+			info, created, err := c.Connect(r.Context(), kind, r.PathValue("name"), req.Host, lun, given)
 			respond(w, info, createdCode(created), err)
 		})
 
 		mux.HandleFunc("DELETE /"+coll+"/{name}/connections/{host}", func(w http.ResponseWriter, r *http.Request) {
-			warning, err := c.Disconnect(opCtx(r), kind, r.PathValue("name"), r.PathValue("host"))
+			warning, err := c.Disconnect(r.Context(), kind, r.PathValue("name"), r.PathValue("host"))
 			respondWithWarning(w, map[string]any{"disconnected": r.PathValue("name")}, warning, err)
 		})
 
@@ -209,7 +209,7 @@ func Handler(c *Coordinator) http.Handler {
 		if !readJSON(w, r, &req) {
 			return
 		}
-		h, created, err := c.CreateHost(opCtx(r), req.Name, req.IQNs)
+		h, created, err := c.CreateHost(r.Context(), req.Name, req.IQNs)
 		respond(w, h, createdCode(created), err)
 	})
 
@@ -229,7 +229,7 @@ func Handler(c *Coordinator) http.Handler {
 		if !readJSON(w, r, &req) {
 			return
 		}
-		h, err := c.RenameHost(opCtx(r), r.PathValue("name"), req.Name)
+		h, err := c.RenameHost(r.Context(), r.PathValue("name"), req.Name)
 		respond(w, h, http.StatusOK, err)
 	})
 
@@ -249,7 +249,7 @@ func Handler(c *Coordinator) http.Handler {
 				`"iqns" is required; send "iqns":[] to remove every binding`)
 			return
 		}
-		h, warning, err := c.SetBindings(opCtx(r), r.PathValue("name"), req.IQNs, nil, nil)
+		h, warning, err := c.SetBindings(r.Context(), r.PathValue("name"), req.IQNs, nil, nil)
 		respondWithWarning(w, map[string]any{"host": h}, warning, err)
 	})
 
@@ -261,13 +261,13 @@ func Handler(c *Coordinator) http.Handler {
 		if !readJSON(w, r, &req) {
 			return
 		}
-		h, warning, err := c.SetBindings(opCtx(r), r.PathValue("name"), nil, req.Add, req.Remove)
+		h, warning, err := c.SetBindings(r.Context(), r.PathValue("name"), nil, req.Add, req.Remove)
 		respondWithWarning(w, map[string]any{"host": h}, warning, err)
 	})
 
 	mux.HandleFunc("DELETE /hosts/{name}", func(w http.ResponseWriter, r *http.Request) {
 		respond(w, map[string]string{"deleted": r.PathValue("name")}, http.StatusOK,
-			c.DeleteHost(opCtx(r), r.PathValue("name")))
+			c.DeleteHost(r.Context(), r.PathValue("name")))
 	})
 
 	mux.HandleFunc("GET /hosts/{name}/connections", func(w http.ResponseWriter, r *http.Request) {
@@ -331,11 +331,6 @@ func writeJSON(w http.ResponseWriter, code int, v any) {
 func errResp(w http.ResponseWriter, code int, msg string) {
 	errRespFor(w, statusErr(code, "%s", msg))
 }
-
-// opCtx is the context an operation runs under: the request's values, without
-// its cancellation. A write to configfs can't be interrupted, and a change must
-// not stop halfway because the client went away.
-func opCtx(r *http.Request) context.Context { return applog.Observability(r.Context()) }
 
 // errBody is the reply to a call that failed. The code is what a client
 // branches on.

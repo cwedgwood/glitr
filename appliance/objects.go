@@ -95,7 +95,10 @@ func (c *Coordinator) Create(ctx context.Context, kind Kind, req CreateRequest) 
 			"block_size must be %d or %d", DefaultBlockSize, MaxBlockSize)
 	}
 
-	c.mu.Lock()
+	ctx, err = c.lockFor(ctx)
+	if err != nil {
+		return Object{}, false, err
+	}
 	defer c.mu.Unlock()
 
 	// Held from the duplicate check to the commit, so two callers can't both
@@ -272,7 +275,10 @@ func (c *Coordinator) Rename(ctx context.Context, kind Kind, ref, newName string
 	if err := checkName(newName); err != nil {
 		return Object{}, err
 	}
-	c.mu.Lock()
+	ctx, err = c.lockFor(ctx)
+	if err != nil {
+		return Object{}, err
+	}
 	defer c.mu.Unlock()
 
 	o, err := c.resolveObject(kind, ref)
@@ -306,7 +312,10 @@ func (c *Coordinator) Delete(ctx context.Context, kind Kind, ref string) (err er
 	ev := c.beginOp(ctx, objectEvent(kind, "delete"), "ref", ref)
 	defer func() { ev.finish(err) }()
 
-	c.mu.Lock()
+	ctx, err = c.lockFor(ctx)
+	if err != nil {
+		return err
+	}
 	defer c.mu.Unlock()
 
 	o, err := c.resolveObject(kind, ref)
@@ -354,7 +363,10 @@ func (c *Coordinator) Resize(ctx context.Context, kind Kind, ref string, newSize
 	ev := c.beginOp(ctx, objectEvent(kind, "resize"), "ref", ref, "size_bytes", newSize)
 	defer func() { ev.set("rescan_required", rescanRequired).finish(err) }()
 
-	c.mu.Lock()
+	ctx, err = c.lockFor(ctx)
+	if err != nil {
+		return false, err
+	}
 	defer c.mu.Unlock()
 
 	o, err := c.resolveObject(kind, ref)

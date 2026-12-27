@@ -95,7 +95,10 @@ func (c *Coordinator) ClearReservation(ctx context.Context, kind Kind, ref, conf
 		ev.finish(err)
 	}()
 
-	c.mu.Lock()
+	ctx, err = c.lockFor(ctx)
+	if err != nil {
+		return out, err
+	}
 	defer c.mu.Unlock()
 
 	v, err := c.resolveObject(kind, ref)

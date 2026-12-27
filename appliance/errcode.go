@@ -32,6 +32,9 @@ const (
 	// CodeReservationHeld means the object is offline because a reservation it
 	// had may not be in force. Retrying does not help.
 	CodeReservationHeld = "reservation_held"
+	// CodeRequestAbandoned means that the caller had gone before the operation
+	// could start, so nothing was changed.
+	CodeRequestAbandoned = "request_abandoned"
 )
 
 // codeForStatus is the code of an error that has no more specific one.

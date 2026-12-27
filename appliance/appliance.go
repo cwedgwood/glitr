@@ -27,6 +27,7 @@ import (
 	"errors"
 	"fmt"
 	"log/slog"
+	"net/http"
 	"path/filepath"
 	"regexp"
 	"slices"
@@ -34,6 +35,7 @@ import (
 	"sync"
 	"sync/atomic"
 
+	"github.com/cwedgwood/glitr/applog"
 	"github.com/cwedgwood/glitr/lio"
 	"github.com/cwedgwood/glitr/storage"
 )
@@ -200,6 +202,21 @@ func Open(root string, store *storage.Store, m *lio.Manager, cfg Config) (*Coord
 	}
 	c.started = true
 	return c, nil
+}
+
+// lockFor takes c.mu for an operation that changes something, unless ctx ended while
+// it waited: the caller was told that it failed, and may have undone it since. The
+// operation runs under the context returned, which has the values of ctx and never
+// ends, because a write to configfs can't be interrupted and a change must not stop
+// halfway. On an error c.mu is not held.
+func (c *Coordinator) lockFor(ctx context.Context) (context.Context, error) {
+	c.mu.Lock()
+	if err := ctx.Err(); err != nil {
+		c.mu.Unlock()
+		return ctx, statusErrWrap(http.StatusRequestTimeout, CodeRequestAbandoned, err,
+			"nothing was changed: the caller had gone before the operation could start (%v)", err)
+	}
+	return applog.Observability(ctx), nil
 }
 
 // Validate checks what comes from flags or a configuration file, so that a

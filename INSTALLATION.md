@@ -324,6 +324,15 @@ Every path is served under `/v1`. Unversioned paths are not served; they answer
 | `PATCH /v1/hosts/{name}/iqns` | add/remove bindings — body `{"add":[...],"remove":[...]}` |
 | `DELETE /v1/hosts/{name}` | delete |
 
+### A request that times out may still have run
+
+The appliance makes one change at a time, so a request can wait for another. If
+its client goes away meanwhile, the request is dropped once it is its turn: it
+changes nothing, and the log has it with `error_code=request_abandoned`. A change
+that has started is always finished. The client can't tell which happened, and the
+appliance only sees that a client has gone if the connection was closed. So after a
+timeout, look at the state, or repeat the request (but see below about warnings).
+
 ### Warnings ride on failures too
 
 `PUT`/`PATCH /v1/hosts/{name}/iqns` and `DELETE …/connections/{host}` can

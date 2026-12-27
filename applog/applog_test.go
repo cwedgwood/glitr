@@ -290,10 +290,9 @@ func TestHealthProbesAreQuiet(t *testing.T) {
 // TestObservabilityContextCannotBeCancelled is the guard on the invariant the
 // whole correlation design rests on.
 //
-// rest.go deliberately does not plumb r.Context() into operations, because
-// configfs writes block uncancellably in the kernel and a context would
-// advertise a cancellation that cannot happen. A request id must never smuggle
-// cancellation in behind it.
+// An operation that has started runs under this context, because configfs writes
+// block uncancellably in the kernel and a context would advertise a cancellation
+// that cannot happen. A request id must never smuggle cancellation in behind it.
 func TestObservabilityContextCannotBeCancelled(t *testing.T) {
 	parent, cancel := context.WithCancel(context.Background())
 	ctx := Observability(WithRequestID(parent, "abc"))

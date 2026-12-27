@@ -41,7 +41,10 @@ func (c *Coordinator) CreateHost(ctx context.Context, name string, iqns []string
 	if err := checkName(name); err != nil {
 		return Host{}, false, err
 	}
-	c.mu.Lock()
+	ctx, err = c.lockFor(ctx)
+	if err != nil {
+		return Host{}, false, err
+	}
 	defer c.mu.Unlock()
 
 	if existing := c.hostByName(name); existing != nil {
@@ -133,7 +136,10 @@ func (c *Coordinator) RenameHost(ctx context.Context, ref, newName string) (h Ho
 	if err := checkName(newName); err != nil {
 		return Host{}, err
 	}
-	c.mu.Lock()
+	ctx, err = c.lockFor(ctx)
+	if err != nil {
+		return Host{}, err
+	}
 	defer c.mu.Unlock()
 
 	target, err := c.resolveHost(ref)
@@ -169,7 +175,10 @@ func (c *Coordinator) SetBindings(ctx context.Context, ref string, replace, add,
 	ev := c.beginOp(ctx, eventHostBindings, "ref", ref)
 	defer func() { ev.finish(err) }()
 
-	c.mu.Lock()
+	ctx, err = c.lockFor(ctx)
+	if err != nil {
+		return Host{}, "", err
+	}
 	defer c.mu.Unlock()
 
 	host, err := c.resolveHost(ref)
@@ -227,7 +236,10 @@ func (c *Coordinator) DeleteHost(ctx context.Context, ref string) (err error) {
 	ev := c.beginOp(ctx, eventHostDelete, "ref", ref)
 	defer func() { ev.finish(err) }()
 
-	c.mu.Lock()
+	ctx, err = c.lockFor(ctx)
+	if err != nil {
+		return err
+	}
 	defer c.mu.Unlock()
 
 	h, err := c.resolveHost(ref)
@@ -260,7 +272,10 @@ func (c *Coordinator) Connect(ctx context.Context, kind Kind, objectRef, hostRef
 	}
 	defer func() { ev.set("created", created).finish(err) }()
 
-	c.mu.Lock()
+	ctx, err = c.lockFor(ctx)
+	if err != nil {
+		return ConnInfo{}, false, err
+	}
 	defer c.mu.Unlock()
 
 	o, err := c.resolveObject(kind, objectRef)
@@ -334,7 +349,10 @@ func (c *Coordinator) Disconnect(ctx context.Context, kind Kind, objectRef, host
 		"object_name", objectRef, "object_kind", string(kind), "host_name", hostRef)
 	defer func() { ev.finish(err) }()
 
-	c.mu.Lock()
+	ctx, err = c.lockFor(ctx)
+	if err != nil {
+		return "", err
+	}
 	defer c.mu.Unlock()
 
 	o, err := c.resolveObject(kind, objectRef)
