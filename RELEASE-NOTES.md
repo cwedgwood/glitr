@@ -10,7 +10,11 @@ in use can't take the setting that makes the kernel save every reservation.
 
 ## REST API and `applianceclient`: compatible
 
-Nothing was removed. New: `pr_held` in `/health`, and the error codes `reservation_held` and `method_not_allowed`.
+Nothing was removed. New: `pr_held` in `/health`, and the error codes `reservation_held`, `method_not_allowed` and
+`request_abandoned`.
+
+A request whose client has gone away no longer runs once it is its turn. Before, a delete could run after the client was
+told that it failed, and an attach after a later detach.
 
 ## Now refused
 

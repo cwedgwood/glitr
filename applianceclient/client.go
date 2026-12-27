@@ -201,9 +201,17 @@ const (
 	// CodeReservationHeld means that the object is offline because a reservation
 	// it had may not be in force. Retrying does not help: see Health.PRHeld.
 	CodeReservationHeld = "reservation_held"
+	// CodeRequestAbandoned means that the appliance took the caller to be gone
+	// before the operation could start, and changed nothing.
+	CodeRequestAbandoned = "request_abandoned"
 )
 
 // Client talks to one appliance.
+//
+// A call that fails because its context ended, or without an answer, may still have
+// been carried out. The appliance drops a request that is waiting when it sees that
+// the caller has gone, but not one that has started. Repeat the call, or look at the
+// state, before relying on either.
 type Client struct {
 	endpoint *url.URL
 	http     *http.Client

@@ -42,10 +42,9 @@ func RequestID(ctx context.Context) string {
 // Observability derives a context that carries the values of parent -- the
 // request id among them -- but can never be cancelled.
 //
-// This is the boundary between "a request happened" and "an operation runs".
-// Passing r.Context() itself across that boundary would reintroduce
-// cancellation into Create/Connect/Delete, which is precisely what rest.go
-// avoids. Naming it makes the intent reviewable at the call site.
+// This is the boundary between "a request happened" and "an operation runs". The
+// appliance crosses it once an operation has its lock: a request that is still
+// waiting can be given up, and a change that has started must not stop halfway.
 func Observability(parent context.Context) context.Context {
 	return context.WithoutCancel(parent)
 }

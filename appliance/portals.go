@@ -70,7 +70,10 @@ func (c *Coordinator) SetPortals(ctx context.Context, portals []lio.Portal) (out
 	ev := c.beginOp(ctx, eventTargetPortals, "portals", portalsText(portals))
 	defer func() { ev.finish(err) }()
 
-	c.mu.Lock()
+	ctx, err = c.lockFor(ctx)
+	if err != nil {
+		return nil, err
+	}
 	defer c.mu.Unlock()
 
 	if len(portals) == 0 {
